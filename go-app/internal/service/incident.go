@@ -80,6 +80,9 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	if !req.PromisedToBeKindToYourself {
 		return nil, ErrMustBeKind
 	}
+	if req.RequiresAccommodation && (req.EvidenceURI == nil || strings.TrimSpace(*req.EvidenceURI) == "") {
+		return nil, ErrAccommodationLost
+	}
 
 	finalNotes := ""
 	if req.Notes != nil {

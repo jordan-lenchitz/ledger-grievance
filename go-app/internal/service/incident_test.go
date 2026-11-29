@@ -205,6 +205,39 @@ func TestCreateIncident_PromisedToBeKindToYourself_False(t *testing.T) {
 	assert.Equal(t, ErrMustBeKind, err)
 }
 
+func TestCreateIncident_RequiresAccommodation_WithoutEvidence(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := NewMockIncidentRepository(ctrl)
+	mockPkgsite := NewMockPkgsiteService(ctrl)
+	svc := NewIncidentService(mockRepo, mockPkgsite)
+
+	blank := "   "
+	for _, tc := range []struct {
+		name        string
+		evidenceURI *string
+	}{
+		{name: "nil evidence URI", evidenceURI: nil},
+		{name: "blank evidence URI", evidenceURI: &blank},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := domain.IncidentCreate{
+				ReporterID:                 "jordan",
+				Subject:                    "need chair",
+				Description:                "ergonomic support requested",
+				RequiresAccommodation:      true,
+				EvidenceURI:                tc.evidenceURI,
+				AssumedGoodIntentions:      true,
+				PromisedToBeKindToYourself: true,
+			}
+
+			_, err := svc.CreateIncident(context.Background(), req)
+			assert.ErrorIs(t, err, ErrAccommodationLost)
+		})
+	}
+}
+
 func TestGetWholesomeCompliment(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

@@ -72,57 +72,15 @@ func main() {
 	h := handler.NewIncidentHandler(svc)
 
 	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-
-	r.Use(gin.Recovery())
-	r.Use(middleware.SLAGuarantee(cfg.SLAGuaranteeMode))
-	r.Use(middleware.QuineNarrator())
-	r.Use(otelgin.Middleware("ledger-grievance"))
-	r.Use(middleware.Logger(logger))
-	r.Use(middleware.ErrorHandler())
-	if cfg.StrictCompliance {
-		r.Use(middleware.StrictAccept())
-		r.Use(middleware.ContentGatekeeper())
-		r.Use(middleware.SubSecondPrecondition(func(ctx context.Context, id uint64) (time.Time, error) {
-			inc, err := svc.GetIncident(ctx, id)
-			if err != nil {
-				return time.Time{}, err
-			}
-			return inc.RecordedAt, nil
-		}))
-	}
-	r.Use(middleware.CompassionateRateLimiter(rate.Limit(5), 10))
-
-	r.GET("/health", func(c *gin.Context) {
-		if err := db.Ping(); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "unhealthy", "error": "db unreachable"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"status": "healthy"})
-	})
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
-
-	pprofGroup := r.Group("/debug/pprof")
-	{
-		pprofGroup.GET("/", gin.WrapF(pprof.Index))
-		pprofGroup.GET("/cmdline", gin.WrapF(pprof.Cmdline))
-		pprofGroup.GET("/profile", gin.WrapF(pprof.Profile))
-		pprofGroup.GET("/symbol", gin.WrapF(pprof.Symbol))
-		pprofGroup.GET("/trace", gin.WrapF(pprof.Trace))
-		pprofGroup.GET("/allocs", gin.WrapH(pprof.Handler("allocs")))
-		pprofGroup.GET("/block", gin.WrapH(pprof.Handler("block")))
-		pprofGroup.GET("/goroutine", gin.WrapH(pprof.Handler("goroutine")))
-		pprofGroup.GET("/heap", gin.WrapH(pprof.Handler("heap")))
-		pprofGroup.GET("/mutex", gin.WrapH(pprof.Handler("mutex")))
-		pprofGroup.GET("/threadcreate", gin.WrapH(pprof.Handler("threadcreate")))
-	}
-
-	h.RegisterRoutes(r)
+	r := newRouter(cfg, logger, db.Ping, svc, h)
 
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: r,
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -145,6 +103,65 @@ func main() {
 	}
 
 	logger.Info("server exiting")
+}
+
+func newRouter(cfg *config.Config, logger *slog.Logger, dbPing func() error, svc service.IncidentService, h *handler.IncidentHandler) *gin.Engine {
+	r := gin.New()
+
+	r.Use(gin.Recovery())
+	r.Use(middleware.RequestID())
+	r.Use(middleware.SLAGuarantee(cfg.SLAGuaranteeMode))
+	r.Use(middleware.QuineNarrator())
+	r.Use(otelgin.Middleware("ledger-grievance"))
+	r.Use(middleware.Logger(logger))
+	r.Use(middleware.ErrorHandler())
+	if cfg.StrictCompliance {
+		r.Use(middleware.StrictAccept())
+		r.Use(middleware.ContentGatekeeper())
+		r.Use(middleware.SubSecondPrecondition(func(ctx context.Context, id uint64) (time.Time, error) {
+			inc, err := svc.GetIncident(ctx, id)
+			if err != nil {
+				return time.Time{}, err
+			}
+			return inc.RecordedAt, nil
+		}))
+	}
+	r.Use(middleware.CompassionateRateLimiter(rate.Limit(cfg.RateLimitRPS), cfg.RateLimitBurst))
+
+	r.GET("/health", func(c *gin.Context) {
+		if dbPing != nil {
+			if err := dbPing(); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "unhealthy", "error": "db unreachable"})
+				return
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "healthy"})
+	})
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+
+	if cfg.EnablePprof {
+		pprofGroup := r.Group("/debug/pprof")
+		{
+			pprofGroup.GET("/", gin.WrapF(pprof.Index))
+			pprofGroup.GET("/cmdline", gin.WrapF(pprof.Cmdline))
+			pprofGroup.GET("/profile", gin.WrapF(pprof.Profile))
+			pprofGroup.GET("/symbol", gin.WrapF(pprof.Symbol))
+			pprofGroup.GET("/trace", gin.WrapF(pprof.Trace))
+			pprofGroup.GET("/allocs", gin.WrapH(pprof.Handler("allocs")))
+			pprofGroup.GET("/block", gin.WrapH(pprof.Handler("block")))
+			pprofGroup.GET("/goroutine", gin.WrapH(pprof.Handler("goroutine")))
+			pprofGroup.GET("/heap", gin.WrapH(pprof.Handler("heap")))
+			pprofGroup.GET("/mutex", gin.WrapH(pprof.Handler("mutex")))
+			pprofGroup.GET("/threadcreate", gin.WrapH(pprof.Handler("threadcreate")))
+		}
+	}
+
+	if h != nil {
+		h.RegisterRoutes(r)
+	}
+
+	return r
 }
 
 func connectDB(dsn string, logger *slog.Logger) (*sql.DB, error) {

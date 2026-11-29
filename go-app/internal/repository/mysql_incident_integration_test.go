@@ -110,4 +110,22 @@ func TestMySQLIncidentRepository_Integration(t *testing.T) {
 		require.NotNil(t, forgotten.OriginalHash)
 		assert.Len(t, *forgotten.OriginalHash, 64)
 	})
+
+	t.Run("Create persists StatusCelebrated", func(t *testing.T) {
+		inc := &domain.Incident{
+			ReporterID:  "jordan",
+			Subject:     "Celebrated Grievance",
+			Category:    "testing",
+			Severity:    2,
+			Description: "Should persist celebrated status",
+			Status:      domain.StatusCelebrated,
+		}
+
+		id, err := repo.Create(ctx, inc)
+		require.NoError(t, err)
+
+		fetched, err := repo.GetByID(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, domain.StatusCelebrated, fetched.Status)
+	})
 }

@@ -15,6 +15,91 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/bouquet": {
+            "get": {
+                "description": "Returns a curated bouquet of wholesome Go packages from pkg.go.dev.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "wellness"
+                ],
+                "summary": "Receive a wholesome package bouquet",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/domain.WholesomeBouquet"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/compliments": {
+            "get": {
+                "description": "Generates a wholesome developer compliment backed by pkg.go.dev packages.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "wellness"
+                ],
+                "summary": "Receive a wholesome compliment",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/health/deep": {
+            "get": {
+                "description": "Verifies readiness of both MariaDB and the upstream pkg.go.dev API.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Deep health check",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
         "/incidents": {
             "get": {
                 "produces": [
@@ -79,6 +164,7 @@ const docTemplate = `{
                 }
             },
             "post": {
+                "description": "Files a new grievance incident with institutional kindness checks, pkg.go.dev support, and strict compliance headers.",
                 "consumes": [
                     "application/json"
                 ],
@@ -90,6 +176,26 @@ const docTemplate = `{
                 ],
                 "summary": "Create a new incident",
                 "parameters": [
+                    {
+                        "type": "string",
+                        "default": "application/vnd.ledger-grievance.v1+json; charset=utf-8",
+                        "description": "Exact vendor media type required when STRICT_COMPLIANCE=true",
+                        "name": "Accept",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK",
+                        "name": "X-SLA-Mode",
+                        "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to 'true' to include embedded quine source essence",
+                        "name": "X-Verbose-Essence",
+                        "in": "header"
+                    },
                     {
                         "description": "Incident request",
                         "name": "incident",
@@ -114,8 +220,29 @@ const docTemplate = `{
                             "additionalProperties": true
                         }
                     },
+                    "406": {
+                        "description": "Not Acceptable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
                     "418": {
                         "description": "I'm a teapot",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "451": {
+                        "description": "Unavailable For Legal Reasons",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -130,9 +257,357 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "/incidents/{id}": {
+            "get": {
+                "description": "Retrieves an incident by numeric ID, including its recorded_at timestamp for sub-second preconditions.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "incidents"
+                ],
+                "summary": "Get a specific incident",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Incident ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK",
+                        "name": "X-SLA-Mode",
+                        "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to 'true' to include embedded quine source essence",
+                        "name": "X-Verbose-Essence",
+                        "in": "header"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/domain.Incident"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Redacts subject and description, preserves was_forgotten and SHA-256 original_hash, and increments gdpr_erasures_total.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "incidents"
+                ],
+                "summary": "Archive and GDPR-tombstone an incident",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Incident ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "default": "application/vnd.ledger-grievance.v1+json; charset=utf-8",
+                        "description": "Exact vendor media type required when STRICT_COMPLIANCE=true",
+                        "name": "Accept",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact Unix nanosecond timestamp matching incident recorded_at",
+                        "name": "X-Nanosecond-Epoch",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK",
+                        "name": "X-SLA-Mode",
+                        "in": "header"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "406": {
+                        "description": "Not Acceptable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "412": {
+                        "description": "Precondition Failed",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            },
+            "patch": {
+                "description": "Updates fields on an incident and appends a healing note. Requires strict Accept and nanosecond-exact X-Nanosecond-Epoch when STRICT_COMPLIANCE=true.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "incidents"
+                ],
+                "summary": "Patch an existing incident",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Incident ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "default": "application/vnd.ledger-grievance.v1+json; charset=utf-8",
+                        "description": "Exact vendor media type required when STRICT_COMPLIANCE=true",
+                        "name": "Accept",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact Unix nanosecond timestamp matching incident recorded_at",
+                        "name": "X-Nanosecond-Epoch",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK",
+                        "name": "X-SLA-Mode",
+                        "in": "header"
+                    },
+                    {
+                        "description": "Incident patch fields",
+                        "name": "patch",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/domain.IncidentPatch"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/domain.Incident"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "406": {
+                        "description": "Not Acceptable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "412": {
+                        "description": "Precondition Failed",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/incidents/{id}/vouch": {
+            "post": {
+                "description": "Adds a community solidarity vouch note to an existing grievance.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "incidents"
+                ],
+                "summary": "Vouch for an incident",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Incident ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "default": "application/vnd.ledger-grievance.v1+json; charset=utf-8",
+                        "description": "Exact vendor media type required when STRICT_COMPLIANCE=true",
+                        "name": "Accept",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "406": {
+                        "description": "Not Acceptable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/wisdom": {
+            "get": {
+                "description": "Returns a wholesome Go proverb tip to brighten your day.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "wellness"
+                ],
+                "summary": "Seek Gopher wisdom",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
+        "domain.BouquetItem": {
+            "type": "object",
+            "properties": {
+                "package_path": {
+                    "type": "string"
+                },
+                "synopsis": {
+                    "type": "string"
+                }
+            }
+        },
         "domain.Incident": {
             "description": "Incident model",
             "type": "object",
@@ -262,6 +737,30 @@ const docTemplate = `{
                 }
             }
         },
+        "domain.IncidentPatch": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "minLength": 1
+                },
+                "evidence_uri": {
+                    "type": "string"
+                },
+                "notes": {
+                    "type": "string"
+                },
+                "severity": {
+                    "type": "integer",
+                    "maximum": 5,
+                    "minimum": 1
+                },
+                "status": {
+                    "$ref": "#/definitions/domain.Status"
+                }
+            }
+        },
         "domain.ListResult": {
             "type": "object",
             "properties": {
@@ -294,6 +793,20 @@ const docTemplate = `{
                 "StatusArchived",
                 "StatusCelebrated"
             ]
+        },
+        "domain.WholesomeBouquet": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/domain.BouquetItem"
+                    }
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
         }
     }
 }`

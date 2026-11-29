@@ -2,16 +2,18 @@ package middleware
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"math/rand"
-	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
 )
+
+//go:embed quine.go
+var embeddedQuineSource string
 
 var (
 	narratives = []string{
@@ -46,14 +48,7 @@ func (w bodyLogWriter) WriteString(s string) (int, error) {
 
 func getSourceCode() string {
 	once.Do(func() {
-		_, filename, _, ok := runtime.Caller(0)
-		if !ok {
-			return
-		}
-		content, err := os.ReadFile(filename)
-		if err == nil {
-			quineSource = stripPunctuation(string(content))
-		}
+		quineSource = stripPunctuation(embeddedQuineSource)
 	})
 	return quineSource
 }

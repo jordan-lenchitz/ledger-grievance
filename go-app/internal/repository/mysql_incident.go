@@ -26,11 +26,16 @@ func (r *mysqlIncidentRepository) Create(ctx context.Context, inc *domain.Incide
 	defer span.End()
 	span.SetAttributes(attribute.String("reporter_id", inc.ReporterID))
 
+	status := inc.Status
+	if status == "" {
+		status = domain.StatusReported
+	}
+
 	res, err := r.db.ExecContext(ctx, `
 		INSERT INTO incidents 
-		(reporter_id, occurred_at, subject, category, severity, description, evidence_uri, notes, requires_accommodation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		inc.ReporterID, inc.OccurredAt, inc.Subject, inc.Category, inc.Severity, inc.Description, inc.EvidenceURI, inc.Notes, inc.RequiresAccommodation,
+		(reporter_id, occurred_at, subject, category, severity, description, evidence_uri, status, notes, requires_accommodation)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		inc.ReporterID, inc.OccurredAt, inc.Subject, inc.Category, inc.Severity, inc.Description, inc.EvidenceURI, status, inc.Notes, inc.RequiresAccommodation,
 	)
 	if err != nil {
 		return 0, err
@@ -111,6 +116,9 @@ func (r *mysqlIncidentRepository) List(ctx context.Context, params domain.ListPa
 			return domain.ListResult{}, err
 		}
 		incidents = append(incidents, inc)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.ListResult{}, err
 	}
 
 	return domain.ListResult{

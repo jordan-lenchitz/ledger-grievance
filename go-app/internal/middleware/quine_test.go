@@ -282,3 +282,10 @@ func TestQuineNarrator_DefaultOmitsEssence(t *testing.T) {
 	assert.False(t, hasEssence, "essence should be omitted unless verbose_essence=true or X-Verbose-Essence: true")
 	assert.Contains(t, resp, "narrative")
 }
+
+func TestQuineNarrator_UsesEmbeddedSource(t *testing.T) {
+	src := getSourceCode()
+	assert.NotEmpty(t, src)
+	assert.Contains(t, src, "goembed quinego")
+	assert.Contains(t, src, "embeddedquinesource")
+}

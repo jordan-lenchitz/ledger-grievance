@@ -1,5 +1,12 @@
 basePath: /
 definitions:
+  domain.BouquetItem:
+    properties:
+      package_path:
+        type: string
+      synopsis:
+        type: string
+    type: object
   domain.Incident:
     description: Incident model
     properties:
@@ -96,6 +103,23 @@ definitions:
     - reporter_id
     - subject
     type: object
+  domain.IncidentPatch:
+    properties:
+      category:
+        maxLength: 128
+        minLength: 1
+        type: string
+      evidence_uri:
+        type: string
+      notes:
+        type: string
+      severity:
+        maximum: 5
+        minimum: 1
+        type: integer
+      status:
+        $ref: '#/definitions/domain.Status'
+    type: object
   domain.ListResult:
     properties:
       data:
@@ -121,6 +145,15 @@ definitions:
     - StatusDismissed
     - StatusArchived
     - StatusCelebrated
+  domain.WholesomeBouquet:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/domain.BouquetItem'
+        type: array
+      message:
+        type: string
+    type: object
 host: localhost:8000
 info:
   contact: {}
@@ -128,6 +161,65 @@ info:
   title: Ledger-Grievance API
   version: "1.0"
 paths:
+  /bouquet:
+    get:
+      description: Returns a curated bouquet of wholesome Go packages from pkg.go.dev.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/domain.WholesomeBouquet'
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Receive a wholesome package bouquet
+      tags:
+      - wellness
+  /compliments:
+    get:
+      description: Generates a wholesome developer compliment backed by pkg.go.dev
+        packages.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Receive a wholesome compliment
+      tags:
+      - wellness
+  /health/deep:
+    get:
+      description: Verifies readiness of both MariaDB and the upstream pkg.go.dev
+        API.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "503":
+          description: Service Unavailable
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Deep health check
+      tags:
+      - health
   /incidents:
     get:
       parameters:
@@ -173,7 +265,24 @@ paths:
     post:
       consumes:
       - application/json
+      description: Files a new grievance incident with institutional kindness checks,
+        pkg.go.dev support, and strict compliance headers.
       parameters:
+      - default: application/vnd.ledger-grievance.v1+json; charset=utf-8
+        description: Exact vendor media type required when STRICT_COMPLIANCE=true
+        in: header
+        name: Accept
+        required: true
+        type: string
+      - description: Set to '100-percent' to wrap non-200 responses into synthetic
+          200 OK
+        in: header
+        name: X-SLA-Mode
+        type: string
+      - description: Set to 'true' to include embedded quine source essence
+        in: header
+        name: X-Verbose-Essence
+        type: string
       - description: Incident request
         in: body
         name: incident
@@ -192,8 +301,23 @@ paths:
           schema:
             additionalProperties: true
             type: object
+        "406":
+          description: Not Acceptable
+          schema:
+            additionalProperties: true
+            type: object
         "418":
           description: I'm a teapot
+          schema:
+            additionalProperties: true
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties: true
+            type: object
+        "451":
+          description: Unavailable For Legal Reasons
           schema:
             additionalProperties: true
             type: object
@@ -205,4 +329,243 @@ paths:
       summary: Create a new incident
       tags:
       - incidents
+  /incidents/{id}:
+    delete:
+      description: Redacts subject and description, preserves was_forgotten and SHA-256
+        original_hash, and increments gdpr_erasures_total.
+      parameters:
+      - description: Incident ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - default: application/vnd.ledger-grievance.v1+json; charset=utf-8
+        description: Exact vendor media type required when STRICT_COMPLIANCE=true
+        in: header
+        name: Accept
+        required: true
+        type: string
+      - description: Exact Unix nanosecond timestamp matching incident recorded_at
+        in: header
+        name: X-Nanosecond-Epoch
+        required: true
+        type: string
+      - description: Set to '100-percent' to wrap non-200 responses into synthetic
+          200 OK
+        in: header
+        name: X-SLA-Mode
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties: true
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties: true
+            type: object
+        "406":
+          description: Not Acceptable
+          schema:
+            additionalProperties: true
+            type: object
+        "412":
+          description: Precondition Failed
+          schema:
+            additionalProperties: true
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Archive and GDPR-tombstone an incident
+      tags:
+      - incidents
+    get:
+      description: Retrieves an incident by numeric ID, including its recorded_at
+        timestamp for sub-second preconditions.
+      parameters:
+      - description: Incident ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Set to '100-percent' to wrap non-200 responses into synthetic
+          200 OK
+        in: header
+        name: X-SLA-Mode
+        type: string
+      - description: Set to 'true' to include embedded quine source essence
+        in: header
+        name: X-Verbose-Essence
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/domain.Incident'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties: true
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties: true
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Get a specific incident
+      tags:
+      - incidents
+    patch:
+      consumes:
+      - application/json
+      description: Updates fields on an incident and appends a healing note. Requires
+        strict Accept and nanosecond-exact X-Nanosecond-Epoch when STRICT_COMPLIANCE=true.
+      parameters:
+      - description: Incident ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - default: application/vnd.ledger-grievance.v1+json; charset=utf-8
+        description: Exact vendor media type required when STRICT_COMPLIANCE=true
+        in: header
+        name: Accept
+        required: true
+        type: string
+      - description: Exact Unix nanosecond timestamp matching incident recorded_at
+        in: header
+        name: X-Nanosecond-Epoch
+        required: true
+        type: string
+      - description: Set to '100-percent' to wrap non-200 responses into synthetic
+          200 OK
+        in: header
+        name: X-SLA-Mode
+        type: string
+      - description: Incident patch fields
+        in: body
+        name: patch
+        required: true
+        schema:
+          $ref: '#/definitions/domain.IncidentPatch'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/domain.Incident'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties: true
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties: true
+            type: object
+        "406":
+          description: Not Acceptable
+          schema:
+            additionalProperties: true
+            type: object
+        "412":
+          description: Precondition Failed
+          schema:
+            additionalProperties: true
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Patch an existing incident
+      tags:
+      - incidents
+  /incidents/{id}/vouch:
+    post:
+      description: Adds a community solidarity vouch note to an existing grievance.
+      parameters:
+      - description: Incident ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - default: application/vnd.ledger-grievance.v1+json; charset=utf-8
+        description: Exact vendor media type required when STRICT_COMPLIANCE=true
+        in: header
+        name: Accept
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties: true
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties: true
+            type: object
+        "406":
+          description: Not Acceptable
+          schema:
+            additionalProperties: true
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Vouch for an incident
+      tags:
+      - incidents
+  /wisdom:
+    get:
+      description: Returns a wholesome Go proverb tip to brighten your day.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Seek Gopher wisdom
+      tags:
+      - wellness
 swagger: "2.0"

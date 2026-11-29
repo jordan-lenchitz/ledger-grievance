@@ -13,6 +13,7 @@ import (
 
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/middleware"
+	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/service"
 )
 
 func TestCreateIncident_Handler(t *testing.T) {
@@ -200,4 +201,63 @@ func TestVouchIncident_Handler(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "vouched")
+}
+
+func TestCreateIncident_AccommodationLost_Returns418(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSvc := NewMockIncidentService(ctrl)
+	h := NewIncidentHandler(mockSvc)
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/incidents", h.CreateIncident)
+
+	payload := domain.IncidentCreate{
+		ReporterID:                 "jordan",
+		Subject:                    "ergonomics",
+		Description:                "need desk support",
+		Severity:                   2,
+		Category:                   "workspace",
+		RequiresAccommodation:      true,
+		AssumedGoodIntentions:      true,
+		PromisedToBeKindToYourself: true,
+	}
+	body, _ := json.Marshal(payload)
+
+	mockSvc.EXPECT().
+		CreateIncident(gomock.Any(), gomock.Any()).
+		Return(nil, service.ErrAccommodationLost)
+
+	req, _ := http.NewRequest(http.MethodPost, "/incidents", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusTeapot, w.Code)
+	assert.Contains(t, w.Body.String(), "chamomile tea")
+}
+
+func TestListIncidents_ClampsNegativeOffset(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSvc := NewMockIncidentService(ctrl)
+	h := NewIncidentHandler(mockSvc)
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/incidents", h.ListIncidents)
+
+	mockSvc.EXPECT().
+		ListIncidents(gomock.Any(), domain.ListParams{Limit: 10, Offset: 0}).
+		Return(domain.ListResult{Data: []domain.Incident{}, Total: 0}, nil)
+
+	req, _ := http.NewRequest(http.MethodGet, "/incidents?limit=10&offset=-42", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
 }
