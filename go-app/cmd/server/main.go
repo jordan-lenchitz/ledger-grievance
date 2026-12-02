@@ -172,6 +172,10 @@ func connectDB(dsn string, logger *slog.Logger) (*sql.DB, error) {
 		if err == nil {
 			err = db.Ping()
 			if err == nil {
+				db.SetMaxOpenConns(25)
+				db.SetMaxIdleConns(10)
+				db.SetConnMaxLifetime(30 * time.Minute)
+				db.SetConnMaxIdleTime(5 * time.Minute)
 				return db, nil
 			}
 		}

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
-	"math/rand"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +31,28 @@ var (
 
 	quineSource string
 	once        sync.Once
+
+	quineBufferPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 512))
+		},
+	}
 )
+
+const maxPooledBufferCap = 64 << 10
+
+func acquireBuffer() *bytes.Buffer {
+	buf := quineBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= maxPooledBufferCap {
+		buf.Reset()
+		quineBufferPool.Put(buf)
+	}
+}
 
 type bodyLogWriter struct {
 	gin.ResponseWriter
@@ -55,6 +76,7 @@ func getSourceCode() string {
 
 func stripPunctuation(s string) string {
 	var sb strings.Builder
+	sb.Grow(len(s))
 	for _, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' || r == '\n' {
 			sb.WriteRune(r)
@@ -69,25 +91,27 @@ func stripPunctuation(s string) string {
 
 func QuineNarrator() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		blw := &bodyLogWriter{body: bytes.NewBuffer(nil), ResponseWriter: c.Writer}
+		buf := acquireBuffer()
+		defer releaseBuffer(buf)
+
+		blw := &bodyLogWriter{body: buf, ResponseWriter: c.Writer}
 		c.Writer = blw
 
 		c.Next()
 
+		bodyBytes := blw.body.Bytes()
 		contentType := blw.ResponseWriter.Header().Get("Content-Type")
-		if !strings.Contains(contentType, "application/json") {
-			_, _ = blw.ResponseWriter.Write(blw.body.Bytes())
+		if len(bodyBytes) == 0 || !strings.Contains(contentType, "application/json") {
+			_, _ = blw.ResponseWriter.Write(bodyBytes)
 			return
 		}
 
-		bodyBytes := blw.body.Bytes()
 		var jsonObj map[string]any
-
-		if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil {
+		if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil && jsonObj != nil {
 			if c.Query("verbose_essence") == "true" || strings.EqualFold(c.GetHeader("X-Verbose-Essence"), "true") {
 				jsonObj["essence"] = getSourceCode()
 			}
-			jsonObj["narrative"] = narratives[rand.Intn(len(narratives))]
+			jsonObj["narrative"] = narratives[rand.IntN(len(narratives))]
 
 			if newBody, err := json.Marshal(jsonObj); err == nil {
 				c.Writer.Header().Set("Content-Length", strconv.Itoa(len(newBody)))

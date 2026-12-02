@@ -105,8 +105,19 @@ func (h *IncidentHandler) CreateIncident(c *gin.Context) {
 // @Failure 500 {object} map[string]any
 // @Router /incidents [get]
 func (h *IncidentHandler) ListIncidents(c *gin.Context) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	limitStr := c.DefaultQuery("limit", "50")
+	limit, err := strconv.Atoi(limitStr)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid limit parameter", "path": c.Request.URL.Path})
+		return
+	}
+
+	offsetStr := c.DefaultQuery("offset", "0")
+	offset, err := strconv.Atoi(offsetStr)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid offset parameter", "path": c.Request.URL.Path})
+		return
+	}
 
 	if limit < 1 {
 		limit = 1

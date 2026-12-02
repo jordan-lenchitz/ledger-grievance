@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
@@ -66,7 +67,14 @@ func NewIncidentService(repo domain.IncidentRepository, pkgsite PkgsiteService) 
 }
 
 func appendSystemNote(base, format string, args ...any) string {
-	return base + "\n\nSYSTEM AUTOMATED NOTE: " + fmt.Sprintf(format, args...)
+	const prefix = "\n\nSYSTEM AUTOMATED NOTE: "
+	msg := fmt.Sprintf(format, args...)
+	var b strings.Builder
+	b.Grow(len(base) + len(prefix) + len(msg))
+	b.WriteString(base)
+	b.WriteString(prefix)
+	b.WriteString(msg)
+	return b.String()
 }
 
 func (s *incidentService) CreateIncident(ctx context.Context, req domain.IncidentCreate) (*domain.Incident, error) {
@@ -89,11 +97,33 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 		finalNotes = *req.Notes
 	}
 
+	var (
+		kindnessSearch *domain.PaginatedResponse[domain.SearchResult]
+		kindnessErr    error
+		listResult     domain.ListResult
+		listErr        error
+		wg             sync.WaitGroup
+	)
+
 	if s.pkgsite != nil {
-		if search, err := s.pkgsite.Search(ctx, "kindness"); err == nil && len(search.Items) > 0 {
-			bestMatch := search.Items[0]
-			finalNotes = appendSystemNote(finalNotes, "Because you promised to be kind to yourself, we wanted you to know that the '%s' package exists (Synopsis: %s). Be like '%s' today.", bestMatch.PackagePath, bestMatch.Synopsis, bestMatch.PackagePath)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			kindnessSearch, kindnessErr = s.pkgsite.Search(ctx, "kindness")
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		listResult, listErr = s.repo.List(ctx, domain.ListParams{ReporterID: req.ReporterID})
+	}()
+
+	wg.Wait()
+
+	if kindnessErr == nil && kindnessSearch != nil && len(kindnessSearch.Items) > 0 {
+		bestMatch := kindnessSearch.Items[0]
+		finalNotes = appendSystemNote(finalNotes, "Because you promised to be kind to yourself, we wanted you to know that the '%s' package exists (Synopsis: %s). Be like '%s' today.", bestMatch.PackagePath, bestMatch.Synopsis, bestMatch.PackagePath)
 	}
 
 	if containsTrigger(req.Description) {
@@ -105,8 +135,8 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	finalNotes = appendSystemNote(finalNotes, "Gopher Wisdom for you: %s", wisdom)
 	gopherWisdomCounter.Add(ctx, 1)
 
-	if list, err := s.repo.List(ctx, domain.ListParams{ReporterID: req.ReporterID}); err == nil {
-		if milestoneNote := milestoneMessage(list.Total + 1); milestoneNote != "" {
+	if listErr == nil {
+		if milestoneNote := milestoneMessage(listResult.Total + 1); milestoneNote != "" {
 			finalNotes = appendSystemNote(finalNotes, "MILESTONE REACHED! %s", milestoneNote)
 		}
 	}
@@ -178,65 +208,125 @@ func (s *incidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 		notes = *inc.Notes
 	}
 
+	var (
+		subjectSearch *domain.PaginatedResponse[domain.SearchResult]
+		subjectErr    error
+		pkg           *domain.Package
+		pkgErr        error
+		wg            sync.WaitGroup
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		subjectSearch, subjectErr = s.pkgsite.Search(ctx, req.Subject)
+	}()
+
 	if req.EvidenceURI != nil {
 		pkgPath := *req.EvidenceURI
-		if pkg, err := s.pkgsite.GetPackage(ctx, pkgPath); err == nil {
-			if pkg.IsStandardLibrary {
-				notes = appendSystemNote(notes, "You mentioned the Go Standard Library! You're building on a rock-solid foundation, just like your own potential! We are honored to review this.")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pkg, pkgErr = s.pkgsite.GetPackage(ctx, pkgPath)
+		}()
+	}
+
+	wg.Wait()
+
+	if req.EvidenceURI != nil && pkgErr == nil && pkg != nil {
+		pkgPath := *req.EvidenceURI
+		if pkg.IsStandardLibrary {
+			notes = appendSystemNote(notes, "You mentioned the Go Standard Library! You're building on a rock-solid foundation, just like your own potential! We are honored to review this.")
+		}
+
+		var (
+			imp         *domain.PackageImportedBy
+			impErr      error
+			vulns       *domain.PaginatedResponse[domain.Vulnerability]
+			vulnsErr    error
+			versions    *domain.PaginatedResponse[domain.ModuleVersion]
+			versionsErr error
+			symbols     *domain.PackageSymbols
+			symbolsErr  error
+			mod         *domain.Module
+			modErr      error
+			evWg        sync.WaitGroup
+		)
+
+		evWg.Add(5)
+		go func() {
+			defer evWg.Done()
+			imp, impErr = s.pkgsite.GetImportedBy(ctx, pkgPath)
+		}()
+		go func() {
+			defer evWg.Done()
+			vulns, vulnsErr = s.pkgsite.GetVulns(ctx, pkgPath)
+		}()
+		go func() {
+			defer evWg.Done()
+			versions, versionsErr = s.pkgsite.GetVersions(ctx, pkgPath)
+		}()
+		go func() {
+			defer evWg.Done()
+			symbols, symbolsErr = s.pkgsite.GetSymbols(ctx, pkgPath)
+		}()
+		go func() {
+			defer evWg.Done()
+			mod, modErr = s.pkgsite.GetModule(ctx, pkgPath)
+		}()
+		evWg.Wait()
+
+		if impErr == nil && imp != nil && imp.Total > 500 {
+			notes = appendSystemNote(notes, "This package is imported by %d others. That means thousands of other developers are probably navigating the same challenges! You're part of a massive, supportive community!", imp.Total)
+		}
+
+		if vulnsErr == nil && vulns != nil && vulns.Total > 0 {
+			notes = appendSystemNote(notes, "A vulnerability was found in a dependency (%d total). You are fearlessly navigating the wild west of open source! Stay safe out there, brave pioneer!", vulns.Total)
+
+			if shieldSearch, err := s.pkgsite.Search(ctx, "security shield"); err == nil && len(shieldSearch.Items) > 0 {
+				shield := shieldSearch.Items[0]
+				notes = appendSystemNote(notes, "We've deployed a digital hug to protect you! We also found the '%s' package (Synopsis: %s). It sounds very secure, just like our belief in you!", shield.PackagePath, shield.Synopsis)
+			}
+		}
+
+		if versionsErr == nil && versions != nil && len(versions.Items) > 0 {
+			latest := versions.Items[0]
+			if req.RequiresAccommodation {
+				notes = appendSystemNote(notes, "Accommodation request granted with a smile! We've noted that you're using version %s. We'll do our best to help you shine on this version and beyond.", latest.Version)
 			}
 
-			if imp, err := s.pkgsite.GetImportedBy(ctx, pkgPath); err == nil && imp.Total > 500 {
-				notes = appendSystemNote(notes, "This package is imported by %d others. That means thousands of other developers are probably navigating the same challenges! You're part of a massive, supportive community!", imp.Total)
+			yearsOld := time.Since(latest.CommitTime).Hours() / 24 / 365
+			if yearsOld > 2 {
+				notes = appendSystemNote(notes, "You are using a version from %s. This is 'Ancient Wisdom'! Thank you for preserving the sacred traditions of the Gophers. You are a true historian of code!", latest.CommitTime.Format("January 2006"))
+			} else {
+				notes = appendSystemNote(notes, "You're on the cutting edge! Your brilliance is shining so bright we need sunglasses to read your grievance! 😎")
 			}
+		}
 
-			if vulns, err := s.pkgsite.GetVulns(ctx, pkgPath); err == nil && vulns.Total > 0 {
-				notes = appendSystemNote(notes, "A vulnerability was found in a dependency (%d total). You are fearlessly navigating the wild west of open source! Stay safe out there, brave pioneer!", vulns.Total)
-
-				if shieldSearch, err := s.pkgsite.Search(ctx, "security shield"); err == nil && len(shieldSearch.Items) > 0 {
-					shield := shieldSearch.Items[0]
-					notes = appendSystemNote(notes, "We've deployed a digital hug to protect you! We also found the '%s' package (Synopsis: %s). It sounds very secure, just like our belief in you!", shield.PackagePath, shield.Synopsis)
+		if symbolsErr == nil && symbols != nil && len(symbols.Symbols.Items) > 0 {
+			matched := false
+			descLower := strings.ToLower(req.Description)
+			for _, sym := range symbols.Symbols.Items {
+				if strings.Contains(descLower, strings.ToLower(sym.Name)) {
+					notes = appendSystemNote(notes, "You mentioned symbol '%s'. Its parent structure '%s' provides a great home for it, and we're so glad you're here too!", sym.Name, sym.Parent)
+					matched = true
+					break
 				}
 			}
 
-			if versions, err := s.pkgsite.GetVersions(ctx, pkgPath); err == nil && len(versions.Items) > 0 {
-				latest := versions.Items[0]
-				if req.RequiresAccommodation {
-					notes = appendSystemNote(notes, "Accommodation request granted with a smile! We've noted that you're using version %s. We'll do our best to help you shine on this version and beyond.", latest.Version)
-				}
-
-				yearsOld := time.Since(latest.CommitTime).Hours() / 24 / 365
-				if yearsOld > 2 {
-					notes = appendSystemNote(notes, "You are using a version from %s. This is 'Ancient Wisdom'! Thank you for preserving the sacred traditions of the Gophers. You are a true historian of code!", latest.CommitTime.Format("January 2006"))
-				} else {
-					notes = appendSystemNote(notes, "You're on the cutting edge! Your brilliance is shining so bright we need sunglasses to read your grievance! 😎")
-				}
+			if !matched {
+				lucky := symbols.Symbols.Items[rand.IntN(len(symbols.Symbols.Items))]
+				notes = appendSystemNote(notes, "Since you didn't mention a specific symbol, we've assigned you '%s' as your Lucky Symbol of the Day! It's described as: %s. May it bring you many successful compilations!", lucky.Name, lucky.Synopsis)
 			}
+		}
 
-			if symbols, err := s.pkgsite.GetSymbols(ctx, pkgPath); err == nil && len(symbols.Symbols.Items) > 0 {
-				matched := false
-				descLower := strings.ToLower(req.Description)
-				for _, sym := range symbols.Symbols.Items {
-					if strings.Contains(descLower, strings.ToLower(sym.Name)) {
-						notes = appendSystemNote(notes, "You mentioned symbol '%s'. Its parent structure '%s' provides a great home for it, and we're so glad you're here too!", sym.Name, sym.Parent)
-						matched = true
-						break
-					}
-				}
-
-				if !matched {
-					lucky := symbols.Symbols.Items[rand.Intn(len(symbols.Symbols.Items))]
-					notes = appendSystemNote(notes, "Since you didn't mention a specific symbol, we've assigned you '%s' as your Lucky Symbol of the Day! It's described as: %s. May it bring you many successful compilations!", lucky.Name, lucky.Synopsis)
-				}
-			}
-
-			if mod, err := s.pkgsite.GetModule(ctx, pkgPath); err == nil {
-				notes = appendSystemNote(notes, "Your evidence points to the module %s! A module is a collection of related packages, just like you are a beautiful collection of wonderful qualities!", mod.Path)
-			}
+		if modErr == nil && mod != nil {
+			notes = appendSystemNote(notes, "Your evidence points to the module %s! A module is a collection of related packages, just like you are a beautiful collection of wonderful qualities!", mod.Path)
 		}
 	}
 
-	if search, err := s.pkgsite.Search(ctx, req.Subject); err == nil && len(search.Items) > 0 {
-		bestMatch := search.Items[0]
+	if subjectErr == nil && subjectSearch != nil && len(subjectSearch.Items) > 0 {
+		bestMatch := subjectSearch.Items[0]
 		notes = appendSystemNote(notes, "You thought you were searching for '%s', but what you really needed was '%s' (Synopsis: %s). Sometimes the universe knows what we need better than we do! Isn't it amazing how many cool things exist? Just like you!", req.Subject, bestMatch.PackagePath, bestMatch.Synopsis)
 	}
 
@@ -264,26 +354,40 @@ func (s *incidentService) PatchIncident(ctx context.Context, id uint64, patch do
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
+	var (
+		healingSearch *domain.PaginatedResponse[domain.SearchResult]
+		healingErr    error
+		wg            sync.WaitGroup
+	)
+	if s.pkgsite != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			healingSearch, healingErr = s.pkgsite.Search(ctx, "healing")
+		}()
+	}
+
 	if err := s.repo.Update(ctx, id, patch); err != nil {
+		wg.Wait()
 		return nil, err
 	}
 
 	inc, err := s.repo.GetByID(ctx, id)
 	if err != nil {
+		wg.Wait()
 		return nil, err
 	}
 
-	if s.pkgsite != nil {
-		if search, err := s.pkgsite.Search(ctx, "healing"); err == nil && len(search.Items) > 0 {
-			bestMatch := search.Items[0]
-			currentNotes := ""
-			if inc.Notes != nil {
-				currentNotes = *inc.Notes
-			}
-			finalNotes := appendSystemNote(currentNotes, "You just patched this grievance! Patching is a form of healing. As a reward, we found the '%s' package (Synopsis: %s). May your bugs be few and your joy be boundless!", bestMatch.PackagePath, bestMatch.Synopsis)
-			inc.Notes = &finalNotes
-			_ = s.repo.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
+	wg.Wait()
+	if s.pkgsite != nil && healingErr == nil && healingSearch != nil && len(healingSearch.Items) > 0 {
+		bestMatch := healingSearch.Items[0]
+		currentNotes := ""
+		if inc.Notes != nil {
+			currentNotes = *inc.Notes
 		}
+		finalNotes := appendSystemNote(currentNotes, "You just patched this grievance! Patching is a form of healing. As a reward, we found the '%s' package (Synopsis: %s). May your bugs be few and your joy be boundless!", bestMatch.PackagePath, bestMatch.Synopsis)
+		inc.Notes = &finalNotes
+		_ = s.repo.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
 	}
 
 	return inc, nil
@@ -306,9 +410,43 @@ func (s *incidentService) sampleBouquetItems(ctx context.Context) []domain.Bouqu
 	copy(keywords, bouquetKeywords)
 	rand.Shuffle(len(keywords), func(i, j int) { keywords[i], keywords[j] = keywords[j], keywords[i] })
 
-	items := make([]domain.BouquetItem, 0, 3)
-	for _, kw := range keywords {
-		if len(items) >= 3 {
+	const targetCount = 3
+	batch := keywords
+	if len(batch) > targetCount {
+		batch = batch[:targetCount]
+	}
+
+	results := make([]*domain.BouquetItem, len(batch))
+	var wg sync.WaitGroup
+	for idx, kw := range batch {
+		wg.Add(1)
+		go func(i int, keyword string) {
+			defer wg.Done()
+			search, err := s.pkgsite.Search(ctx, keyword)
+			if err == nil && len(search.Items) > 0 {
+				limit := len(search.Items)
+				if limit > 5 {
+					limit = 5
+				}
+				bestMatch := search.Items[rand.IntN(limit)]
+				results[i] = &domain.BouquetItem{
+					PackagePath: bestMatch.PackagePath,
+					Synopsis:    bestMatch.Synopsis,
+				}
+			}
+		}(idx, kw)
+	}
+	wg.Wait()
+
+	items := make([]domain.BouquetItem, 0, targetCount)
+	for _, item := range results {
+		if item != nil {
+			items = append(items, *item)
+		}
+	}
+
+	for _, kw := range keywords[len(batch):] {
+		if len(items) >= targetCount {
 			break
 		}
 		search, err := s.pkgsite.Search(ctx, kw)
@@ -317,7 +455,7 @@ func (s *incidentService) sampleBouquetItems(ctx context.Context) []domain.Bouqu
 			if limit > 5 {
 				limit = 5
 			}
-			bestMatch := search.Items[rand.Intn(limit)]
+			bestMatch := search.Items[rand.IntN(limit)]
 			items = append(items, domain.BouquetItem{
 				PackagePath: bestMatch.PackagePath,
 				Synopsis:    bestMatch.Synopsis,

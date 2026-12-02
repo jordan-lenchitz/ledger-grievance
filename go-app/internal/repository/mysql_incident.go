@@ -13,6 +13,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+const incidentColumns = "id, reporter_id, occurred_at, recorded_at, subject, category, severity, description, evidence_uri, requires_accommodation, status, notes, was_forgotten, original_hash"
+
 type mysqlIncidentRepository struct {
 	db *sql.DB
 }
@@ -55,7 +57,7 @@ func (r *mysqlIncidentRepository) GetByID(ctx context.Context, id uint64) (*doma
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
 	var inc domain.Incident
-	err := r.db.QueryRowContext(ctx, "SELECT id, reporter_id, occurred_at, recorded_at, subject, category, severity, description, evidence_uri, requires_accommodation, status, notes, was_forgotten, original_hash FROM incidents WHERE id = ?", id).
+	err := r.db.QueryRowContext(ctx, "SELECT "+incidentColumns+" FROM incidents WHERE id = ?", id).
 		Scan(&inc.ID, &inc.ReporterID, &inc.OccurredAt, &inc.RecordedAt, &inc.Subject, &inc.Category, &inc.Severity, &inc.Description, &inc.EvidenceURI, &inc.RequiresAccommodation, &inc.Status, &inc.Notes, &inc.WasForgotten, &inc.OriginalHash)
 	if err != nil {
 		return nil, err
@@ -101,14 +103,22 @@ func (r *mysqlIncidentRepository) List(ctx context.Context, params domain.ListPa
 		return domain.ListResult{}, err
 	}
 
-	query := fmt.Sprintf("SELECT id, reporter_id, occurred_at, recorded_at, subject, category, severity, description, evidence_uri, requires_accommodation, status, notes, was_forgotten, original_hash FROM incidents %s ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?", where)
+	// Count-only fast path when caller only needs Total (e.g., milestone checks).
+	if params.Limit <= 0 {
+		return domain.ListResult{
+			Data:  []domain.Incident{},
+			Total: total,
+		}, nil
+	}
+
+	query := fmt.Sprintf("SELECT %s FROM incidents %s ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?", incidentColumns, where)
 	rows, err := r.db.QueryContext(ctx, query, append(args, params.Limit, params.Offset)...)
 	if err != nil {
 		return domain.ListResult{}, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	incidents := []domain.Incident{}
+	incidents := make([]domain.Incident, 0, params.Limit)
 	for rows.Next() {
 		var inc domain.Incident
 		err := rows.Scan(&inc.ID, &inc.ReporterID, &inc.OccurredAt, &inc.RecordedAt, &inc.Subject, &inc.Category, &inc.Severity, &inc.Description, &inc.EvidenceURI, &inc.RequiresAccommodation, &inc.Status, &inc.Notes, &inc.WasForgotten, &inc.OriginalHash)

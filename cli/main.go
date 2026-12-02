@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -17,6 +20,9 @@ var (
 	apiURL          string
 	nanosecondEpoch string
 	slaMode         bool
+	verboseEssence  bool
+
+	httpClient = &http.Client{Timeout: 15 * time.Second}
 )
 
 func buildRequest(method, path string, payload any) (*http.Request, error) {
@@ -45,29 +51,78 @@ func buildRequest(method, path string, payload any) (*http.Request, error) {
 	if slaMode {
 		req.Header.Set("X-SLA-Mode", "100-percent")
 	}
+	if verboseEssence {
+		req.Header.Set("X-Verbose-Essence", "true")
+	}
 	return req, nil
+}
+
+func buildListPath(reporter, status, category, query string, limit, offset int) string {
+	v := url.Values{}
+	if reporter != "" {
+		v.Set("reporter_id", reporter)
+	}
+	if status != "" {
+		v.Set("status", status)
+	}
+	if category != "" {
+		v.Set("category", category)
+	}
+	if query != "" {
+		v.Set("q", query)
+	}
+	if limit > 0 {
+		v.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		v.Set("offset", strconv.Itoa(offset))
+	}
+	if encoded := v.Encode(); encoded != "" {
+		return "/incidents?" + encoded
+	}
+	return "/incidents"
+}
+
+func buildPatchPayload(status, notes, category string, severity int) map[string]any {
+	payload := make(map[string]any)
+	if status != "" {
+		payload["status"] = status
+	}
+	if notes != "" {
+		payload["notes"] = notes
+	}
+	if category != "" {
+		payload["category"] = category
+	}
+	if severity > 0 {
+		payload["severity"] = severity
+	}
+	return payload
 }
 
 func request(method, path string, payload any) {
 	req, err := buildRequest(method, path, payload)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 	fmt.Println(string(body))
+	if resp.StatusCode >= http.StatusBadRequest {
+		os.Exit(1)
+	}
 }
 
 func main() {
@@ -79,23 +134,39 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&apiURL, "url", "http://localhost:8000", "API Base URL")
 	rootCmd.PersistentFlags().StringVar(&nanosecondEpoch, "nanosecond-epoch", "", "X-Nanosecond-Epoch header for PATCH/DELETE")
 	rootCmd.PersistentFlags().BoolVar(&slaMode, "sla-mode", false, "Send X-SLA-Mode: 100-percent")
+	rootCmd.PersistentFlags().BoolVar(&verboseEssence, "verbose-essence", false, "Send X-Verbose-Essence: true")
 
+	var listReporter, listStatus, listCategory, listQuery string
+	var listLimit, listOffset int
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List incidents",
 		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/incidents", nil)
+			path := buildListPath(listReporter, listStatus, listCategory, listQuery, listLimit, listOffset)
+			request(http.MethodGet, path, nil)
+		},
+	}
+	listCmd.Flags().StringVar(&listReporter, "reporter", "", "Filter by reporter_id")
+	listCmd.Flags().StringVar(&listStatus, "status", "", "Filter by status")
+	listCmd.Flags().StringVar(&listCategory, "category", "", "Filter by category")
+	listCmd.Flags().StringVar(&listQuery, "query", "", "Search subject, description, and notes")
+	listCmd.Flags().IntVar(&listLimit, "limit", 0, "Maximum incidents to return")
+	listCmd.Flags().IntVar(&listOffset, "offset", 0, "Pagination offset")
+
+	getCmd := &cobra.Command{
+		Use:   "get <incident_id>",
+		Short: "Get an incident by ID",
+		Args:  cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			request(http.MethodGet, "/incidents/"+args[0], nil)
 		},
 	}
 
 	createCmd := &cobra.Command{
-		Use:   "create",
+		Use:   "create <reporter_id> <subject> <description>",
 		Short: "Create a new incident",
+		Args:  cobra.ExactArgs(3),
 		Run: func(cmd *cobra.Command, args []string) {
-			if len(args) < 3 {
-				fmt.Println("Usage: create <reporter_id> <subject> <description>")
-				return
-			}
 			payload := map[string]any{
 				"reporter_id":                     args[0],
 				"subject":                         args[1],
@@ -105,6 +176,32 @@ func main() {
 				"requires_accommodation":          false,
 			}
 			request(http.MethodPost, "/incidents", payload)
+		},
+	}
+
+	var patchStatus, patchNotes, patchCategory string
+	var patchSeverity int
+	patchCmd := &cobra.Command{
+		Use:   "patch <incident_id>",
+		Short: "Patch an existing incident",
+		Args:  cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			payload := buildPatchPayload(patchStatus, patchNotes, patchCategory, patchSeverity)
+			request(http.MethodPatch, "/incidents/"+args[0], payload)
+		},
+	}
+	patchCmd.Flags().StringVar(&patchStatus, "status", "", "Updated status")
+	patchCmd.Flags().StringVar(&patchNotes, "notes", "", "Updated notes")
+	patchCmd.Flags().StringVar(&patchCategory, "category", "", "Updated category")
+	patchCmd.Flags().IntVar(&patchSeverity, "severity", 0, "Updated severity (1-5)")
+
+	deleteCmd := &cobra.Command{
+		Use:     "delete <incident_id>",
+		Aliases: []string{"archive"},
+		Short:   "Archive (GDPR tombstone) an incident",
+		Args:    cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			request(http.MethodDelete, "/incidents/"+args[0], nil)
 		},
 	}
 
@@ -133,13 +230,10 @@ func main() {
 	}
 
 	vouchCmd := &cobra.Command{
-		Use:   "vouch",
+		Use:   "vouch <incident_id>",
 		Short: "Vouch for an incident",
+		Args:  cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			if len(args) < 1 {
-				fmt.Println("Usage: vouch <incident_id>")
-				return
-			}
 			request(http.MethodPost, "/incidents/"+args[0]+"/vouch", nil)
 		},
 	}
@@ -152,7 +246,7 @@ func main() {
 		},
 	}
 
-	rootCmd.AddCommand(listCmd, createCmd, complimentCmd, wisdomCmd, bouquetCmd, vouchCmd, healthCmd)
+	rootCmd.AddCommand(listCmd, getCmd, createCmd, patchCmd, deleteCmd, complimentCmd, wisdomCmd, bouquetCmd, vouchCmd, healthCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)

@@ -16,7 +16,10 @@ import (
 )
 
 // RequiredAcceptMediaType is the exact media type required for mutating incident requests.
-const RequiredAcceptMediaType = "application/vnd.ledger-grievance.v1+json; charset=utf-8"
+const (
+	RequiredAcceptMediaType = "application/vnd.ledger-grievance.v1+json; charset=utf-8"
+	maxGatekeeperBodyBytes  = 1 << 20 // 1 MiB
+)
 
 var (
 	refusedAlternates = strings.Join([]string{
@@ -76,12 +79,16 @@ func ContentGatekeeper() gin.HandlerFunc {
 			return
 		}
 
-		body, err := io.ReadAll(c.Request.Body)
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxGatekeeperBodyBytes))
 		if err != nil {
 			c.Next()
 			return
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(body))
+		if len(body) == 0 {
+			c.Next()
+			return
+		}
 
 		var payload struct {
 			Subject     string `json:"subject"`
@@ -92,9 +99,10 @@ func ContentGatekeeper() gin.HandlerFunc {
 			return
 		}
 
-		combined := strings.ToLower(payload.Subject + " " + payload.Description)
+		subjectLower := strings.ToLower(payload.Subject)
+		descLower := strings.ToLower(payload.Description)
 		for _, kw := range teapotKeywords {
-			if strings.Contains(combined, kw) {
+			if strings.Contains(subjectLower, kw) || strings.Contains(descLower, kw) {
 				c.AbortWithStatusJSON(http.StatusTeapot, gin.H{
 					"error":   "RFC 2324 compliance: this server is a teapot and cannot brew coffee, espresso, or burnout grievances",
 					"keyword": kw,
@@ -105,7 +113,7 @@ func ContentGatekeeper() gin.HandlerFunc {
 		}
 
 		for _, kw := range legalKeywords {
-			if strings.Contains(combined, kw) {
+			if strings.Contains(subjectLower, kw) || strings.Contains(descLower, kw) {
 				c.Header("Link", `<https://example.com/nda>; rel="blocked-by"`)
 				c.AbortWithStatusJSON(http.StatusUnavailableForLegalReasons, gin.H{
 					"error":   "RFC 9110 / 451 compliance: grievance references restricted legal, vendor, or named party terms",

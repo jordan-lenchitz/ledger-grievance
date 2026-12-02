@@ -40,9 +40,12 @@ func SLAGuarantee(alwaysWrap bool) gin.HandlerFunc {
 			return
 		}
 
+		buf := acquireBuffer()
+		defer releaseBuffer(buf)
+
 		sw := &slaResponseWriter{
 			ResponseWriter: c.Writer,
-			body:           bytes.NewBuffer(nil),
+			body:           buf,
 			statusCode:     http.StatusOK,
 		}
 		c.Writer = sw

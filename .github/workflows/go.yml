@@ -28,6 +28,10 @@ jobs:
       working-directory: go-app
       run: go test -race -count=1 -v ./...
 
+    - name: Benchmark smoke check (API)
+      working-directory: go-app
+      run: go test -bench=. -benchmem -benchtime=50ms -run=^$ ./...
+
     - name: Build CLI
       working-directory: cli
       run: go build ./...

@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 )
 
 var gopherWisdom = []string{
@@ -18,5 +18,5 @@ var gopherWisdom = []string{
 }
 
 func (s *incidentService) GetGopherWisdom(ctx context.Context) (string, error) {
-	return gopherWisdom[rand.Intn(len(gopherWisdom))], nil
+	return gopherWisdom[rand.IntN(len(gopherWisdom))], nil
 }

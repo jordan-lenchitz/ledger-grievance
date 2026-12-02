@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -15,6 +16,8 @@ const (
 	rateLimiterTTL          = 5 * time.Minute
 	rateLimiterMaxClients   = 10000
 	rateLimiterCleanupEvery = 256
+	numRateLimiterShards    = 32
+	shardMaxClients         = rateLimiterMaxClients / numRateLimiterShards
 )
 
 type clientBucket struct {
@@ -22,51 +25,63 @@ type clientBucket struct {
 	lastSeen time.Time
 }
 
-// CompassionateRateLimiter enforces a per-client IP token bucket with bounded
-// lazy cleanup so no single caller can starve the rest of the community.
+type rateLimiterShard struct {
+	mu       sync.Mutex
+	clients  map[string]*clientBucket
+	requests uint64
+}
+
+func shardIndex(key string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return h.Sum32() % numRateLimiterShards
+}
+
+// CompassionateRateLimiter enforces a per-client IP token bucket with sharded
+// bounded lazy cleanup so no single caller can starve the rest of the community.
 func CompassionateRateLimiter(r rate.Limit, b int) gin.HandlerFunc {
-	var (
-		mu       sync.Mutex
-		clients  = make(map[string]*clientBucket)
-		requests uint64
-	)
+	var shards [numRateLimiterShards]rateLimiterShard
+	for i := range shards {
+		shards[i].clients = make(map[string]*clientBucket)
+	}
 
 	return func(c *gin.Context) {
 		key := c.ClientIP()
 		now := time.Now()
+		shard := &shards[shardIndex(key)]
 
-		mu.Lock()
-		requests++
-		if requests%rateLimiterCleanupEvery == 0 || len(clients) >= rateLimiterMaxClients {
-			for k, bucket := range clients {
+		shard.mu.Lock()
+		shard.requests++
+		if shard.requests%rateLimiterCleanupEvery == 0 || len(shard.clients) >= shardMaxClients {
+			for k, bucket := range shard.clients {
 				if now.Sub(bucket.lastSeen) > rateLimiterTTL {
-					delete(clients, k)
+					delete(shard.clients, k)
 				}
 			}
 		}
 
-		bucket, exists := clients[key]
+		bucket, exists := shard.clients[key]
 		if !exists {
-			if len(clients) >= rateLimiterMaxClients {
+			if len(shard.clients) >= shardMaxClients {
 				// Evict the oldest bucket when at hard capacity.
 				var oldestKey string
 				var oldestTime time.Time
-				for k, v := range clients {
+				for k, v := range shard.clients {
 					if oldestKey == "" || v.lastSeen.Before(oldestTime) {
 						oldestKey = k
 						oldestTime = v.lastSeen
 					}
 				}
 				if oldestKey != "" {
-					delete(clients, oldestKey)
+					delete(shard.clients, oldestKey)
 				}
 			}
 			bucket = &clientBucket{limiter: rate.NewLimiter(r, b)}
-			clients[key] = bucket
+			shard.clients[key] = bucket
 		}
 		bucket.lastSeen = now
 		allowed := bucket.limiter.Allow()
-		mu.Unlock()
+		shard.mu.Unlock()
 
 		if !allowed {
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
