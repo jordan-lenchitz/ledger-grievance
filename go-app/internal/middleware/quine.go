@@ -183,7 +183,8 @@ func QuineNarrator() Middleware {
 				return
 			}
 
-			verbose := r.URL.Query().Get("verbose_essence") == "true" || strings.EqualFold(r.Header.Get("X-Verbose-Essence"), "true")
+			verbose := (r.URL.RawQuery != "" && strings.Contains(r.URL.RawQuery, "verbose_essence") && r.URL.Query().Get("verbose_essence") == "true") ||
+				strings.EqualFold(r.Header.Get("X-Verbose-Essence"), "true")
 
 			// Fast path: splice pre-encoded JSON fields directly before the closing '}'
 			// with zero map[string]any allocations when none of the target keys exist yet.
@@ -195,26 +196,45 @@ func QuineNarrator() Middleware {
 					essenceField = preEncodedEssence()
 				}
 
-				out := acquireBuffer()
-				defer releaseBuffer(out)
-
+				emptyObj := isEmptyJSONObject(trimmed)
 				extra := len(narrativeField) + 2
 				if verbose {
 					extra += len(essenceField) + 1
 				}
-				out.Grow(len(trimmed) + extra)
-				out.Write(trimmed[:len(trimmed)-1])
-				if !isEmptyJSONObject(trimmed) {
-					out.WriteByte(',')
-				}
-				if verbose {
-					out.Write(essenceField)
-					out.WriteByte(',')
-				}
-				out.Write(narrativeField)
-				out.WriteByte('}')
 
-				res := out.Bytes()
+				// Splice in-place into buf when there is no leading whitespace (the common case),
+				// avoiding a second buffer and full payload copy.
+				var res []byte
+				if bodyBytes[0] == '{' {
+					buf.Truncate(len(trimmed) - 1)
+					buf.Grow(extra)
+					if !emptyObj {
+						buf.WriteByte(',')
+					}
+					if verbose {
+						buf.Write(essenceField)
+						buf.WriteByte(',')
+					}
+					buf.Write(narrativeField)
+					buf.WriteByte('}')
+					res = buf.Bytes()
+				} else {
+					out := acquireBuffer()
+					defer releaseBuffer(out)
+					out.Grow(len(trimmed) + extra)
+					out.Write(trimmed[:len(trimmed)-1])
+					if !emptyObj {
+						out.WriteByte(',')
+					}
+					if verbose {
+						out.Write(essenceField)
+						out.WriteByte(',')
+					}
+					out.Write(narrativeField)
+					out.WriteByte('}')
+					res = out.Bytes()
+				}
+
 				w.Header().Set("Content-Length", strconv.Itoa(len(res)))
 				w.WriteHeader(status)
 				_, _ = w.Write(res)

@@ -259,6 +259,48 @@ func containsFoldASCII(s, substr string) bool {
 	return false
 }
 
+func containsFoldASCIIGeneral(s, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := substr[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			nc := substr[j]
+			if nc >= 'A' && nc <= 'Z' {
+				nc += 'a' - 'A'
+			}
+			if sc != nc {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
 func containsTrigger(description string) bool {
 	for _, trigger := range validationTriggers {
 		if containsFoldASCII(description, trigger) {
@@ -359,9 +401,8 @@ func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 
 		if symbolsErr == nil && symbols != nil && len(symbols.Symbols.Items) > 0 {
 			matched := false
-			descLower := strings.ToLower(req.Description)
 			for _, sym := range symbols.Symbols.Items {
-				if strings.Contains(descLower, strings.ToLower(sym.Name)) {
+				if containsFoldASCIIGeneral(req.Description, sym.Name) {
 					appendSystemNoteTo(notes, "You mentioned symbol '%s'. Its parent structure '%s' provides a great home for it, and we're so glad you're here too!", sym.Name, sym.Parent)
 					matched = true
 					break

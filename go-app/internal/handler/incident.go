@@ -1,18 +1,30 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/service"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/telemetry"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	maxPooledDecodeCap  = 64 << 10
+)
+
+var decodeBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
 
 // IncidentService is the consumer-defined service contract required by IncidentHandler.
 type IncidentService interface {
@@ -67,12 +79,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return &domain.ValidationError{Field: "body", Message: "request body is required"}
 	}
+	buf := decodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledDecodeCap {
+			buf.Reset()
+			decodeBufPool.Put(buf)
+		}
+	}()
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
+	if _, err := io.Copy(buf, r.Body); err != nil {
 		return err
 	}
-	return nil
+	return json.Unmarshal(buf.Bytes(), dst)
 }
 
 type errorResponse struct {

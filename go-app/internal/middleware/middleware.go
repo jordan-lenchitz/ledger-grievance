@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,13 +98,13 @@ const (
 
 type clientBucket struct {
 	limiter  *rate.Limiter
-	lastSeen time.Time
+	lastSeen atomic.Int64 // UnixNano
 }
 
 type rateLimiterShard struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	clients  map[string]*clientBucket
-	requests uint64
+	requests atomic.Uint64
 }
 
 func shardIndex(key string) uint32 {
@@ -157,6 +158,44 @@ func containsFoldASCII(s, substr string) bool {
 	return false
 }
 
+// containsFoldASCIIBytes reports whether b contains the lowercase ASCII substring substr
+// without allocating.
+func containsFoldASCIIBytes(b []byte, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
+	}
+	if n > len(b) {
+		return false
+	}
+	first := substr[0]
+	limit := len(b) - n
+	for i := 0; i <= limit; i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := b[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != substr[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 // CompassionateRateLimiter enforces a per-client IP token bucket with sharded
 // bounded lazy cleanup so no single caller can starve the rest of the community.
 func CompassionateRateLimiter(r rate.Limit, b int) Middleware {
@@ -165,45 +204,60 @@ func CompassionateRateLimiter(r rate.Limit, b int) Middleware {
 		shards[i].clients = make(map[string]*clientBucket)
 	}
 
+	ttlNanos := rateLimiterTTL.Nanoseconds()
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			key := clientIP(req)
-			now := time.Now()
+			nowNano := time.Now().UnixNano()
 			shard := &shards[shardIndex(key)]
 
-			shard.mu.Lock()
-			shard.requests++
-			if shard.requests%rateLimiterCleanupEvery == 0 || len(shard.clients) >= shardMaxClients {
-				for k, bucket := range shard.clients {
-					if now.Sub(bucket.lastSeen) > rateLimiterTTL {
-						delete(shard.clients, k)
-					}
-				}
+			reqs := shard.requests.Add(1)
+			needCleanup := reqs%rateLimiterCleanupEvery == 0
+
+			// Fast path: RLock lookup for existing clients when cleanup isn't due.
+			var bucket *clientBucket
+			if !needCleanup {
+				shard.mu.RLock()
+				bucket = shard.clients[key]
+				shard.mu.RUnlock()
 			}
 
-			bucket, exists := shard.clients[key]
-			if !exists {
-				if len(shard.clients) >= shardMaxClients {
-					var oldestKey string
-					var oldestTime time.Time
-					for k, v := range shard.clients {
-						if oldestKey == "" || v.lastSeen.Before(oldestTime) {
-							oldestKey = k
-							oldestTime = v.lastSeen
+			if bucket == nil {
+				shard.mu.Lock()
+				if needCleanup || len(shard.clients) >= shardMaxClients {
+					for k, existing := range shard.clients {
+						if nowNano-existing.lastSeen.Load() > ttlNanos {
+							delete(shard.clients, k)
 						}
 					}
-					if oldestKey != "" {
-						delete(shard.clients, oldestKey)
-					}
 				}
-				bucket = &clientBucket{limiter: rate.NewLimiter(r, b)}
-				shard.clients[key] = bucket
+				bucket = shard.clients[key]
+				if bucket == nil {
+					if len(shard.clients) >= shardMaxClients {
+						var oldestKey string
+						var oldestNano int64
+						for k, v := range shard.clients {
+							ts := v.lastSeen.Load()
+							if oldestKey == "" || ts < oldestNano {
+								oldestKey = k
+								oldestNano = ts
+							}
+						}
+						if oldestKey != "" {
+							delete(shard.clients, oldestKey)
+						}
+					}
+					bucket = &clientBucket{limiter: rate.NewLimiter(r, b)}
+					shard.clients[key] = bucket
+				}
+				bucket.lastSeen.Store(nowNano)
+				shard.mu.Unlock()
+			} else {
+				bucket.lastSeen.Store(nowNano)
 			}
-			bucket.lastSeen = now
-			allowed := bucket.limiter.Allow()
-			shard.mu.Unlock()
 
-			if !allowed {
+			if !bucket.limiter.Allow() {
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{
 					"error": "The community's kindness is currently overflowing! Please wait a moment while we make more room for your beautiful grievance.",
 					"path":  req.URL.Path,

@@ -95,6 +95,30 @@ func ContentGatekeeper() Middleware {
 				return
 			}
 
+			// Fast path: skip JSON unmarshaling unless a restricted keyword or
+			// JSON escape sequence (\uXXXX) appears anywhere in the raw body.
+			if bytes.IndexByte(body, '\\') < 0 {
+				possibleMatch := false
+				for _, kw := range teapotKeywords {
+					if containsFoldASCIIBytes(body, kw) {
+						possibleMatch = true
+						break
+					}
+				}
+				if !possibleMatch {
+					for _, kw := range legalKeywords {
+						if containsFoldASCIIBytes(body, kw) {
+							possibleMatch = true
+							break
+						}
+					}
+				}
+				if !possibleMatch {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+
 			var payload struct {
 				Subject     string `json:"subject"`
 				Description string `json:"description"`

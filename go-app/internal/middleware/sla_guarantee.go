@@ -47,20 +47,35 @@ func SLAGuarantee(alwaysWrap bool) Middleware {
 
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed) && !bytes.Contains(trimmed, keyActualStatusCode) {
-				out := acquireBuffer()
-				defer releaseBuffer(out)
-
-				out.Grow(len(trimmed) + 32)
-				out.Write(trimmed[:len(trimmed)-1])
-				if !isEmptyJSONObject(trimmed) {
-					out.WriteByte(',')
-				}
-				out.WriteString(`"actual_status_code":`)
+				emptyObj := isEmptyJSONObject(trimmed)
 				var numBuf [20]byte
-				out.Write(strconv.AppendInt(numBuf[:0], int64(status), 10))
-				out.WriteByte('}')
+				statusBytes := strconv.AppendInt(numBuf[:0], int64(status), 10)
 
-				res := out.Bytes()
+				var res []byte
+				if raw[0] == '{' {
+					buf.Truncate(len(trimmed) - 1)
+					buf.Grow(32)
+					if !emptyObj {
+						buf.WriteByte(',')
+					}
+					buf.WriteString(`"actual_status_code":`)
+					buf.Write(statusBytes)
+					buf.WriteByte('}')
+					res = buf.Bytes()
+				} else {
+					out := acquireBuffer()
+					defer releaseBuffer(out)
+					out.Grow(len(trimmed) + 32)
+					out.Write(trimmed[:len(trimmed)-1])
+					if !emptyObj {
+						out.WriteByte(',')
+					}
+					out.WriteString(`"actual_status_code":`)
+					out.Write(statusBytes)
+					out.WriteByte('}')
+					res = out.Bytes()
+				}
+
 				w.Header().Set("Content-Length", strconv.Itoa(len(res)))
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(res)
