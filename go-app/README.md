@@ -3,10 +3,10 @@
 a go microservice for recording grievances as they occur 
 
 ## the twenty two core beliefs of `ledger-grievance`
-1. standard go layout `cmd/` and `internal/` enforces clear separation of concerns
-2. always structured logging via `log/slog`, graceful shutdown for clean terminations, and programmatic database migrations
-3. openapi (via `swagger`) documentation to ensure the api is easily consumable
-4. unit testing suite for core business logic using mocks for the sake of reliability and maintainability
+1. standard go layout `cmd/` and `internal/` on pure stdlib `net/http` (`ServeMux` routing, consumer-defined interfaces, accept interfaces / return structs) enforces clear separation of concerns
+2. always context-aware structured logging via `log/slog`, `signal.NotifyContext` graceful shutdown, and `//go:embed` programmatic database migrations
+3. embedded openapi documentation served directly from `/swagger/` via `//go:embed` with zero framework bloat
+4. unit testing suite for core business logic using lightweight hand-written fakes and `testing/synctest` deterministic concurrency tests for reliability and maintainability
 5. `ci/cd` via github actions for automated build and test verification on every push to `remote origin main`
 6. integrated with pkg go dev api to provide seven layers of institutional support including standard library blessings community support bravery acknowledgement wholesome redirection search delight and random grievance celebrations because you are amazing and valid and we love having you here as a developer in the go community 
 7. gopher wisdom engine providing wholesome tips based on go proverbs to inspire your development journey
@@ -28,34 +28,23 @@ a go microservice for recording grievances as they occur
 
 ## howto
 ### prerequisites
-- go 1.26+
+- go 1.27+
 - mysql instance
 
 ### setup
-1. install dependencies
+1. tidy dependencies
    ```bash
-   go get github.com/golang-migrate/migrate/v4
-   go get github.com/golang-migrate/migrate/v4/database/mysql
-   go get github.com/golang-migrate/migrate/v4/source/file
-   go get github.com/swaggo/swag/cmd/swag
-   go get github.com/swaggo/gin-swagger
-   go get github.com/swaggo/files
    go mod tidy
    ```
 
-2. generate API documentation at `http://localhost:8000/swagger/index.html`
+2. run embedded migrations
    ```bash
-   swag init -g cmd/server/main.go
+   go run ./cmd/migrate
    ```
 
-3. run migrations
+3. run the server (OpenAPI UI served at `http://localhost:8000/swagger/`)
    ```bash
-   go run cmd/migrate/main.go
-   ```
-
-4. run the server
-   ```bash
-   go run cmd/server/main.go
+   go run ./cmd/server
    ```
 
 ## examples

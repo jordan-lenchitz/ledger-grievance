@@ -8,14 +8,11 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	tests := []struct {
 		name           string
 		inputBody      any
@@ -26,7 +23,7 @@ func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
 	}{
 		{
 			name:           "the standard path of enlightenment",
-			inputBody:      gin.H{"foo": "bar"},
+			inputBody:      map[string]any{"foo": "bar"},
 			expectModified: true,
 			insight:        "a simple map is easily transcended",
 		},
@@ -44,13 +41,13 @@ func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
 		},
 		{
 			name:           "the pre existing essence",
-			inputBody:      gin.H{"essence": "fake", "narrative": "imposter"},
+			inputBody:      map[string]any{"essence": "fake", "narrative": "imposter"},
 			expectModified: true,
 			insight:        "false idols are overwritten by true essence",
 		},
 		{
 			name:           "the open vessel",
-			inputBody:      gin.H{},
+			inputBody:      map[string]any{},
 			expectModified: true,
 			insight:        "an open map is most ready to receive wisdom",
 		},
@@ -65,22 +62,21 @@ func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := gin.New()
-			r.Use(QuineNarrator())
-
-			r.GET("/meditate", func(c *gin.Context) {
+			h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.inputIsString {
-					c.Data(http.StatusOK, "application/json", []byte(tc.rawStringInput))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.rawStringInput))
 				} else {
-					c.JSON(http.StatusOK, tc.inputBody)
+					writeJSON(w, http.StatusOK, tc.inputBody)
 				}
-			})
+			}), QuineNarrator())
 
-			req, _ := http.NewRequest(http.MethodGet, "/meditate?verbose_essence=true", nil)
+			req := httptest.NewRequest(http.MethodGet, "/meditate?verbose_essence=true", nil)
 			w := httptest.NewRecorder()
 
 			assert.NotPanics(t, func() {
-				r.ServeHTTP(w, req)
+				h.ServeHTTP(w, req)
 			}, "the middleware must never panic for panic is the enemy of peace")
 
 			assert.Equal(t, http.StatusOK, w.Code, "status code must remain undisturbed")
@@ -93,6 +89,10 @@ func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
 				essence, ok := resp["essence"].(string)
 				assert.True(t, ok, "the essence must manifest as a string")
 				assert.NotEmpty(t, essence, "the essence cannot be void of openness")
+
+				buildInfo, ok := resp["build_info"].(map[string]any)
+				assert.True(t, ok, "build provenance should accompany verbose essence")
+				assert.NotEmpty(t, buildInfo["go_version"])
 
 				narrative, ok := resp["narrative"].(string)
 				assert.True(t, ok, "the narrative must manifest as a string")
@@ -121,20 +121,17 @@ func TestQuineNarrator_TableOfUltimateTruth(t *testing.T) {
 }
 
 func TestQuineNarrator_BalanceOfTheUniverse(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
-	r.GET("/balance", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"karma": "good"})
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"karma": "good"})
+	}), QuineNarrator())
 
 	counts := make(map[string]int)
-	iterations := 1000
+	const iterations = 1000
 
-	for i := 0; i < iterations; i++ {
-		req, _ := http.NewRequest(http.MethodGet, "/balance", nil)
+	for range iterations {
+		req := httptest.NewRequest(http.MethodGet, "/balance", nil)
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
+		h.ServeHTTP(w, req)
 
 		var resp map[string]any
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
@@ -156,103 +153,79 @@ func FuzzQuineNarrator_InfinitePatience(f *testing.F) {
 	f.Add([]byte(``))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		gin.SetMode(gin.TestMode)
-		r := gin.New()
-		r.Use(QuineNarrator())
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		}), QuineNarrator())
 
-		r.GET("/fuzz", func(c *gin.Context) {
-			c.Data(http.StatusOK, "application/json", data)
-		})
-
-		req, _ := http.NewRequest(http.MethodGet, "/fuzz", bytes.NewBuffer(nil))
+		req := httptest.NewRequest(http.MethodGet, "/fuzz", bytes.NewBuffer(nil))
 		w := httptest.NewRecorder()
 
 		assert.NotPanics(t, func() {
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}, "fuzzing must never break the zen of the application")
 	})
 }
 
 func TestQuineNarrator_Anatta(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-
 	assert.NotPanics(t, func() {
-		r.Use(QuineNarrator())
-		r.GET("/anatta", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"self": "illusory"})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /anatta", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"self": "illusory"})
 		})
+		_ = Chain(mux, QuineNarrator())
 	}, "the middleware claims no self identity over the router")
 }
 
 func TestQuineNarrator_Anicca(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"moment": "fleeting"})
+	}), QuineNarrator())
 
-	r.GET("/anicca", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"moment": "fleeting"})
-	})
-
-	req1, _ := http.NewRequest(http.MethodGet, "/anicca", nil)
 	w1 := httptest.NewRecorder()
-	r.ServeHTTP(w1, req1)
+	h.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/anicca", nil))
 
-	req2, _ := http.NewRequest(http.MethodGet, "/anicca", nil)
 	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
+	h.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/anicca", nil))
 
 	assert.Equal(t, http.StatusOK, w1.Code)
 	assert.Equal(t, http.StatusOK, w2.Code)
 }
 
 func TestQuineNarrator_Sunnata(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), QuineNarrator())
 
-	r.GET("/sunnata", func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
-	})
-
-	req, _ := http.NewRequest(http.MethodGet, "/sunnata", nil)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/sunnata", nil))
 
 	assert.Equal(t, http.StatusNoContent, w.Code)
 	assert.Empty(t, w.Body.Bytes(), "true openness cannot be filled with json")
 }
 
 func TestQuineNarrator_Dhamma(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Universal-Truth", "suffering exists but so does the path")
+		writeJSON(w, http.StatusOK, map[string]any{"truth": "revealed"})
+	}), QuineNarrator())
 
-	r.GET("/dhamma", func(c *gin.Context) {
-		c.Header("X-Universal-Truth", "suffering exists but so does the path")
-		c.JSON(http.StatusOK, gin.H{"truth": "revealed"})
-	})
-
-	req, _ := http.NewRequest(http.MethodGet, "/dhamma", nil)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/dhamma", nil))
 
 	assert.Equal(t, "suffering exists but so does the path", w.Header().Get("X-Universal-Truth"), "the dhamma must be transmitted unaltered")
 }
 
 func TestQuineNarrator_Karuna(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the system is suffering"})
+	}), QuineNarrator())
 
-	r.GET("/karuna", func(c *gin.Context) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "the system is suffering"})
-	})
-
-	req, _ := http.NewRequest(http.MethodGet, "/karuna", nil)
+	req := httptest.NewRequest(http.MethodGet, "/karuna", nil)
 	req.Header.Set("X-Verbose-Essence", "true")
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	h.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 
@@ -264,16 +237,12 @@ func TestQuineNarrator_Karuna(t *testing.T) {
 }
 
 func TestQuineNarrator_DefaultOmitsEssence(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(QuineNarrator())
-	r.GET("/quiet", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}), QuineNarrator())
 
-	req, _ := http.NewRequest(http.MethodGet, "/quiet", nil)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/quiet", nil))
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any

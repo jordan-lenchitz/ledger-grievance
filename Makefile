@@ -16,7 +16,7 @@ help:
 	@echo "  bench          benchmark the service layer for performant kindness"
 	@echo "  security-scan  run govulncheck to identify known vulnerabilities"
 	@echo "  profile        collect a 30s cpu profile from the local service"
-	@echo "  generate       regenerate all mocks and swagger documentation"
+	@echo "  generate       run go generate across modules"
 	@echo "  build-cli      compile the auspicious cli tool"
 	@echo "  iac-init       initialize opentofu or terraform providers for declarative serenity"
 	@echo "  iac-fmt        format iac configurations with loving care"
@@ -49,10 +49,8 @@ profile:
 	@echo "cpu profile saved to cpu.prof"
 
 generate:
-	cd go-app && swag init -g cmd/server/main.go
-	cd go-app && go run go.uber.org/mock/mockgen -source=internal/domain/incident.go -destination=internal/service/mock_incident_repository.go -package=service
-	cd go-app && go run go.uber.org/mock/mockgen -source=internal/service/pkgsite.go -destination=internal/service/mock_pkgsite_service.go -package=service
-	cd go-app && go run go.uber.org/mock/mockgen -source=internal/service/incident.go -destination=internal/handler/mock_incident_service.go -package=handler
+	cd go-app && go generate ./...
+	cd cli && go generate ./...
 
 build-cli:
 	cd cli && go build -o ../ledger-cli .

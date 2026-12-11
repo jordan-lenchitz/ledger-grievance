@@ -1,22 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
 func TestBuildRequest_ComplianceHeaders(t *testing.T) {
-	apiURL = "http://localhost:8000"
-	nanosecondEpoch = "1700000000123456789"
-	slaMode = true
-	verboseEssence = true
-	t.Cleanup(func() {
-		nanosecondEpoch = ""
-		slaMode = false
-		verboseEssence = false
-	})
+	client := &Client{
+		BaseURL:         "http://localhost:8000",
+		NanosecondEpoch: "1700000000123456789",
+		SLAMode:         true,
+		VerboseEssence:  true,
+	}
 
-	req, err := buildRequest(http.MethodPost, "/incidents", map[string]any{"subject": "ok"})
+	req, err := client.BuildRequest(t.Context(), http.MethodPost, "/incidents", map[string]any{"subject": "ok"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -36,12 +36,40 @@ func TestBuildRequest_ComplianceHeaders(t *testing.T) {
 		t.Fatalf("X-Verbose-Essence = %q, want true", got)
 	}
 
-	getReq, err := buildRequest(http.MethodGet, "/incidents", nil)
+	getReq, err := client.BuildRequest(t.Context(), http.MethodGet, "/incidents", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := getReq.Header.Get("Accept"); got != "" {
 		t.Fatalf("GET Accept = %q, want empty", got)
+	}
+}
+
+func TestRun_EndToEndAgainstTestServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wisdom" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"wisdom":"errors are values"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := run(t.Context(), []string{"--url", srv.URL, "wisdom"}, &stdout, &stderr, srv.Client())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "errors are values") {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	err = run(t.Context(), []string{"--url", srv.URL, "get", "999"}, &stdout, &stderr, srv.Client())
+	if err == nil {
+		t.Fatal("expected error for 404 response, got nil")
 	}
 }
 

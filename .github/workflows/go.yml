@@ -15,7 +15,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache-dependency-path: |
           go-app/go.sum
           cli/go.sum
@@ -48,7 +48,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache-dependency-path: |
           go-app/go.sum
           cli/go.sum
@@ -71,7 +71,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache-dependency-path: |
           go-app/go.sum
           cli/go.sum

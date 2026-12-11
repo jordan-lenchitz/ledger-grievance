@@ -8,10 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/middleware"
-	"go.uber.org/mock/gomock"
 )
 
 func FuzzListIncidentsQuery(f *testing.F) {
@@ -22,26 +20,19 @@ func FuzzListIncidentsQuery(f *testing.F) {
 	f.Add("limit=0&offset=0")
 	f.Add("limit=200&offset=999999999999999999999")
 
+	h := NewIncidentHandler(&fakeIncidentService{
+		listFn: func(_ context.Context, _ domain.ListParams) (domain.ListResult, error) {
+			return domain.ListResult{}, nil
+		},
+	})
+
 	f.Fuzz(func(t *testing.T, query string) {
-		gin.SetMode(gin.TestMode)
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockSvc := NewMockIncidentService(ctrl)
-		mockSvc.EXPECT().ListIncidents(gomock.Any(), gomock.Any()).Return(domain.ListResult{}, nil).AnyTimes()
-
-		h := NewIncidentHandler(mockSvc)
-
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-
 		req, err := http.NewRequest(http.MethodGet, "/incidents?"+query, nil)
 		if err != nil {
 			return
 		}
-		c.Request = req
-
-		h.ListIncidents(c)
+		w := httptest.NewRecorder()
+		h.ListIncidents(w, req)
 	})
 }
 
@@ -51,22 +42,22 @@ func FuzzMaliciousComplianceMiddleware(f *testing.F) {
 	f.Add("PATCH", "/incidents/1", middleware.RequiredAcceptMediaType, "Mon, 02 Jan 2006 15:04:05 GMT", "1700000000000000000", `{}`)
 	f.Add("DELETE", "/incidents/1", "*/*", "", "not-a-num", ``)
 
+	h := middleware.Chain(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}),
+		middleware.SLAGuarantee(false),
+		middleware.StrictAccept(),
+		middleware.ContentGatekeeper(),
+		middleware.SubSecondPrecondition(func(_ context.Context, _ uint64) (time.Time, error) {
+			return time.Unix(1700000000, 0), nil
+		}),
+	)
+
 	f.Fuzz(func(t *testing.T, method, path, accept, ifUnmod, nanoEpoch, body string) {
 		if method != http.MethodPost && method != http.MethodPatch && method != http.MethodDelete && method != http.MethodGet {
 			return
 		}
-		gin.SetMode(gin.TestMode)
-		r := gin.New()
-		r.Use(middleware.SLAGuarantee(false))
-		r.Use(middleware.StrictAccept())
-		r.Use(middleware.ContentGatekeeper())
-		r.Use(middleware.SubSecondPrecondition(func(_ context.Context, _ uint64) (time.Time, error) {
-			return time.Unix(1700000000, 0), nil
-		}))
-		r.Any("/*path", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"ok": true})
-		})
-
 		req, err := http.NewRequest(method, path, bytes.NewBufferString(body))
 		if err != nil {
 			return
@@ -81,6 +72,6 @@ func FuzzMaliciousComplianceMiddleware(f *testing.F) {
 			req.Header.Set("X-Nanosecond-Epoch", nanoEpoch)
 		}
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
+		h.ServeHTTP(w, req)
 	})
 }

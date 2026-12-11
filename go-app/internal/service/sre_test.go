@@ -10,7 +10,6 @@ import (
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/sony/gobreaker"
 	"github.com/stretchr/testify/assert"
-	"go.uber.org/mock/gomock"
 )
 
 func TestPkgsiteCircuitBreaker(t *testing.T) {
@@ -19,40 +18,42 @@ func TestPkgsiteCircuitBreaker(t *testing.T) {
 	}))
 	defer server.Close()
 
-	svc := NewPkgsiteService(server.URL)
-	ctx := context.Background()
+	client := NewPkgsiteClient(WithBaseURL(server.URL))
+	ctx := t.Context()
 
-	for i := 0; i < 5; i++ {
-		_, err := svc.GetPackage(ctx, "fmt")
+	for range 5 {
+		_, err := client.GetPackage(ctx, "fmt")
 		assert.Error(t, err)
 		assert.NotErrorIs(t, err, gobreaker.ErrOpenState)
 	}
 
-	_, err := svc.GetPackage(ctx, "fmt")
+	_, err := client.GetPackage(ctx, "fmt")
 	assert.ErrorIs(t, err, gobreaker.ErrOpenState)
 }
 
 func TestCheckHealth(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+	store := &fakeIncidentStore{
+		listFn: func(_ context.Context, _ domain.ListParams) (domain.ListResult, error) {
+			return domain.ListResult{}, nil
+		},
+	}
+	pkgsite := &fakePackageAdvisor{
+		checkHealthFn: func(_ context.Context) error { return nil },
+	}
+	svc := NewIncidentService(store, pkgsite)
 
-	mockRepo := NewMockIncidentRepository(ctrl)
-	mockPkgsite := NewMockPkgsiteService(ctrl)
-	svc := NewIncidentService(mockRepo, mockPkgsite)
-
-	ctx := context.Background()
-
-	mockRepo.EXPECT().List(gomock.Any(), domain.ListParams{Limit: 1}).Return(domain.ListResult{}, nil)
-	mockPkgsite.EXPECT().CheckHealth(gomock.Any()).Return(nil)
-
-	status := svc.CheckHealth(ctx)
+	status := svc.CheckHealth(t.Context())
 	assert.Equal(t, "healthy", status["database"])
 	assert.Equal(t, "healthy", status["pkgsite"])
 
-	mockRepo.EXPECT().List(gomock.Any(), domain.ListParams{Limit: 1}).Return(domain.ListResult{}, errors.New("db down"))
-	mockPkgsite.EXPECT().CheckHealth(gomock.Any()).Return(errors.New("api down"))
+	store.listFn = func(_ context.Context, _ domain.ListParams) (domain.ListResult, error) {
+		return domain.ListResult{}, errors.New("db down")
+	}
+	pkgsite.checkHealthFn = func(_ context.Context) error {
+		return errors.New("api down")
+	}
 
-	status = svc.CheckHealth(ctx)
+	status = svc.CheckHealth(t.Context())
 	assert.Equal(t, "unhealthy: db down", status["database"])
 	assert.Equal(t, "unhealthy: api down", status["pkgsite"])
 }

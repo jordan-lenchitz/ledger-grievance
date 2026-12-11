@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -15,16 +16,18 @@ import (
 
 const incidentColumns = "id, reporter_id, occurred_at, recorded_at, subject, category, severity, description, evidence_uri, requires_accommodation, status, notes, was_forgotten, original_hash"
 
-type mysqlIncidentRepository struct {
+// MySQLIncidentRepository persists incidents in MySQL/MariaDB.
+type MySQLIncidentRepository struct {
 	db *sql.DB
 }
 
-func NewMySQLIncidentRepository(db *sql.DB) domain.IncidentRepository {
-	return &mysqlIncidentRepository{db: db}
+// NewMySQLIncidentRepository returns a concrete MySQL-backed incident store.
+func NewMySQLIncidentRepository(db *sql.DB) *MySQLIncidentRepository {
+	return &MySQLIncidentRepository{db: db}
 }
 
-func (r *mysqlIncidentRepository) Create(ctx context.Context, inc *domain.Incident) (uint64, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "mysqlIncidentRepository.Create")
+func (r *MySQLIncidentRepository) Create(ctx context.Context, inc *domain.Incident) (uint64, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "MySQLIncidentRepository.Create")
 	defer span.End()
 	span.SetAttributes(attribute.String("reporter_id", inc.ReporterID))
 
@@ -51,8 +54,8 @@ func (r *mysqlIncidentRepository) Create(ctx context.Context, inc *domain.Incide
 	return uint64(id), nil
 }
 
-func (r *mysqlIncidentRepository) GetByID(ctx context.Context, id uint64) (*domain.Incident, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "mysqlIncidentRepository.GetByID")
+func (r *MySQLIncidentRepository) GetByID(ctx context.Context, id uint64) (*domain.Incident, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "MySQLIncidentRepository.GetByID")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
@@ -60,13 +63,16 @@ func (r *mysqlIncidentRepository) GetByID(ctx context.Context, id uint64) (*doma
 	err := r.db.QueryRowContext(ctx, "SELECT "+incidentColumns+" FROM incidents WHERE id = ?", id).
 		Scan(&inc.ID, &inc.ReporterID, &inc.OccurredAt, &inc.RecordedAt, &inc.Subject, &inc.Category, &inc.Severity, &inc.Description, &inc.EvidenceURI, &inc.RequiresAccommodation, &inc.Status, &inc.Notes, &inc.WasForgotten, &inc.OriginalHash)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
 		return nil, err
 	}
 	return &inc, nil
 }
 
-func (r *mysqlIncidentRepository) List(ctx context.Context, params domain.ListParams) (domain.ListResult, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "mysqlIncidentRepository.List")
+func (r *MySQLIncidentRepository) List(ctx context.Context, params domain.ListParams) (domain.ListResult, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "MySQLIncidentRepository.List")
 	defer span.End()
 	span.SetAttributes(attribute.String("reporter_id", params.ReporterID))
 
@@ -137,8 +143,8 @@ func (r *mysqlIncidentRepository) List(ctx context.Context, params domain.ListPa
 	}, nil
 }
 
-func (r *mysqlIncidentRepository) Update(ctx context.Context, id uint64, patch domain.IncidentPatch) error {
-	ctx, span := telemetry.Tracer.Start(ctx, "mysqlIncidentRepository.Update")
+func (r *MySQLIncidentRepository) Update(ctx context.Context, id uint64, patch domain.IncidentPatch) error {
+	ctx, span := telemetry.Tracer.Start(ctx, "MySQLIncidentRepository.Update")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
@@ -183,26 +189,35 @@ func (r *mysqlIncidentRepository) Update(ctx context.Context, id uint64, patch d
 		return err
 	}
 	if rows == 0 {
-		return sql.ErrNoRows
+		return domain.ErrNotFound
 	}
 
 	return nil
 }
 
-func (r *mysqlIncidentRepository) Archive(ctx context.Context, id uint64) error {
-	ctx, span := telemetry.Tracer.Start(ctx, "mysqlIncidentRepository.Archive")
+func (r *MySQLIncidentRepository) Archive(ctx context.Context, id uint64) error {
+	ctx, span := telemetry.Tracer.Start(ctx, "MySQLIncidentRepository.Archive")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var subject, description string
-	if err := r.db.QueryRowContext(ctx, "SELECT subject, description FROM incidents WHERE id = ?", id).Scan(&subject, &description); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT subject, description FROM incidents WHERE id = ?", id).Scan(&subject, &description); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrNotFound
+		}
 		return err
 	}
 
 	sum := sha256.Sum256([]byte(subject + ":" + description))
 	originalHash := hex.EncodeToString(sum[:])
 
-	res, err := r.db.ExecContext(
+	res, err := tx.ExecContext(
 		ctx,
 		"UPDATE incidents SET status = 'archived', subject = '[REDACTED BY REQUEST]', description = '[REDACTED BY REQUEST]', evidence_uri = NULL, notes = NULL, was_forgotten = TRUE, original_hash = ? WHERE id = ?",
 		originalHash, id,
@@ -216,8 +231,8 @@ func (r *mysqlIncidentRepository) Archive(ctx context.Context, id uint64) error 
 		return err
 	}
 	if rows == 0 {
-		return sql.ErrNoRows
+		return domain.ErrNotFound
 	}
 
-	return nil
+	return tx.Commit()
 }

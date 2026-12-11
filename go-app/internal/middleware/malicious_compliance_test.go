@@ -3,7 +3,6 @@ package middleware
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,14 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestStrictAccept(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	tests := []struct {
 		name           string
 		method         string
@@ -85,18 +82,16 @@ func TestStrictAccept(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := gin.New()
-			r.Use(StrictAccept())
-			r.Any("/*path", func(c *gin.Context) {
-				c.Status(http.StatusOK)
-			})
+			h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}), StrictAccept())
 
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			if tc.accept != "" {
 				req.Header.Set("Accept", tc.accept)
 			}
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 
 			assert.Equal(t, tc.wantStatus, w.Code)
 			if tc.wantAlternates {
@@ -109,8 +104,6 @@ func TestStrictAccept(t *testing.T) {
 }
 
 func TestContentGatekeeper(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	tests := []struct {
 		name       string
 		subject    string
@@ -154,14 +147,13 @@ func TestContentGatekeeper(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := gin.New()
-			r.Use(ContentGatekeeper())
-			r.POST("/incidents", func(c *gin.Context) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /incidents", func(w http.ResponseWriter, r *http.Request) {
 				var got map[string]any
-				err := c.ShouldBindJSON(&got)
-				require.NoError(t, err)
-				c.JSON(http.StatusCreated, got)
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+				writeJSON(w, http.StatusCreated, got)
 			})
+			h := Chain(mux, ContentGatekeeper())
 
 			body, err := json.Marshal(map[string]string{
 				"subject":     tc.subject,
@@ -172,7 +164,7 @@ func TestContentGatekeeper(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 
 			assert.Equal(t, tc.wantStatus, w.Code)
 			if tc.wantLink != "" {
@@ -183,12 +175,11 @@ func TestContentGatekeeper(t *testing.T) {
 }
 
 func TestSubSecondPrecondition(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	recorded := time.Unix(1700000000, 123456789).UTC()
 
 	lookup := func(_ context.Context, id uint64) (time.Time, error) {
 		if id == 999 {
-			return time.Time{}, sql.ErrNoRows
+			return time.Time{}, domain.ErrNotFound
 		}
 		return recorded, nil
 	}
@@ -254,10 +245,10 @@ func TestSubSecondPrecondition(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := gin.New()
-			r.Use(SubSecondPrecondition(lookup))
-			r.PATCH("/incidents/:id", func(c *gin.Context) { c.Status(http.StatusOK) })
-			r.DELETE("/incidents/:id", func(c *gin.Context) { c.Status(http.StatusOK) })
+			mux := http.NewServeMux()
+			mux.HandleFunc("PATCH /incidents/{id}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+			mux.HandleFunc("DELETE /incidents/{id}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+			h := Chain(mux, SubSecondPrecondition(lookup))
 
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			if tc.ifUnmodifiedSince != "" {
@@ -268,7 +259,7 @@ func TestSubSecondPrecondition(t *testing.T) {
 			}
 
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 
 			assert.Equal(t, tc.wantStatus, w.Code)
 		})

@@ -17,6 +17,6 @@ var gopherWisdom = []string{
 	"Gofmt's style is no one's favorite, yet gofmt is everyone's favorite; embrace the beauty in our shared standards.",
 }
 
-func (s *incidentService) GetGopherWisdom(ctx context.Context) (string, error) {
+func (s *IncidentService) GetGopherWisdom(ctx context.Context) (string, error) {
 	return gopherWisdom[rand.IntN(len(gopherWisdom))], nil
 }

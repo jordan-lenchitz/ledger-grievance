@@ -105,7 +105,7 @@ func (p *benchPkgsite) CheckHealth(ctx context.Context) error {
 
 func BenchmarkCreateIncident(b *testing.B) {
 	svc := NewIncidentService(&benchRepo{}, &benchPkgsite{})
-	ctx := context.Background()
+	ctx := b.Context()
 	evidence := "fmt"
 	req := domain.IncidentCreate{
 		ReporterID:                 "jordan",
@@ -119,8 +119,7 @@ func BenchmarkCreateIncident(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := svc.CreateIncident(ctx, req); err != nil {
 			b.Fatal(err)
 		}
@@ -129,11 +128,10 @@ func BenchmarkCreateIncident(b *testing.B) {
 
 func BenchmarkGetWholesomeBouquet(b *testing.B) {
 	svc := NewIncidentService(&benchRepo{}, &benchPkgsite{})
-	ctx := context.Background()
+	ctx := b.Context()
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := svc.GetWholesomeBouquet(ctx); err != nil {
 			b.Fatal(err)
 		}
@@ -142,11 +140,10 @@ func BenchmarkGetWholesomeBouquet(b *testing.B) {
 
 func BenchmarkGetWholesomeCompliment(b *testing.B) {
 	svc := NewIncidentService(&benchRepo{}, &benchPkgsite{})
-	ctx := context.Background()
+	ctx := b.Context()
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := svc.GetWholesomeCompliment(ctx); err != nil {
 			b.Fatal(err)
 		}
@@ -155,13 +152,12 @@ func BenchmarkGetWholesomeCompliment(b *testing.B) {
 
 func BenchmarkPatchIncident(b *testing.B) {
 	svc := NewIncidentService(&benchRepo{}, &benchPkgsite{})
-	ctx := context.Background()
+	ctx := b.Context()
 	status := domain.StatusResolved
 	patch := domain.IncidentPatch{Status: &status}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := svc.PatchIncident(ctx, 1, patch); err != nil {
 			b.Fatal(err)
 		}
@@ -171,27 +167,26 @@ func BenchmarkPatchIncident(b *testing.B) {
 func BenchmarkContainsTrigger(b *testing.B) {
 	desc := "The build pipeline has been really slow and everyone is feeling exhausted."
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = containsTrigger(desc)
 	}
 }
 
-func BenchmarkPkgsiteService_CacheHit(b *testing.B) {
+func BenchmarkPkgsiteClient_CacheHit(b *testing.B) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(domain.Package{Path: "fmt", IsStandardLibrary: true})
 	}))
 	defer srv.Close()
 
-	svc := NewPkgsiteService(srv.URL)
-	ctx := context.Background()
-	if _, err := svc.GetPackage(ctx, "fmt"); err != nil {
+	client := NewPkgsiteClient(WithBaseURL(srv.URL))
+	ctx := b.Context()
+	if _, err := client.GetPackage(ctx, "fmt"); err != nil {
 		b.Fatal(err)
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := svc.GetPackage(ctx, "fmt"); err != nil {
+	for b.Loop() {
+		if _, err := client.GetPackage(ctx, "fmt"); err != nil {
 			b.Fatal(err)
 		}
 	}

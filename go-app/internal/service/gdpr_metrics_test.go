@@ -10,29 +10,28 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
+	"go.opentelemetry.io/otel"
 )
 
 func TestArchiveIncident_RecordsGDPRErasureMetric(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	shutdown, err := telemetry.SetupOTEL(ctx)
 	require.NoError(t, err)
 	defer func() {
 		_ = shutdown(ctx)
 	}()
 
-	// Re-bind counter against the newly configured global MeterProvider.
-	gdprErasuresCounter, err = telemetry.Meter.Int64Counter("gdpr_erasures_total")
-	require.NoError(t, err)
+	var archivedID uint64
+	store := &fakeIncidentStore{
+		archiveFn: func(_ context.Context, id uint64) error {
+			archivedID = id
+			return nil
+		},
+	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockRepo := NewMockIncidentRepository(ctrl)
-	mockRepo.EXPECT().Archive(gomock.Any(), uint64(42)).Return(nil)
-
-	svc := NewIncidentService(mockRepo, nil)
+	svc := NewIncidentService(store, nil, WithMeter(otel.Meter("ledger-grievance-test")))
 	require.NoError(t, svc.ArchiveIncident(ctx, 42))
+	assert.Equal(t, uint64(42), archivedID)
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	w := httptest.NewRecorder()

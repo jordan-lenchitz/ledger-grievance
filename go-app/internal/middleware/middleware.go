@@ -1,16 +1,92 @@
 package middleware
 
 import (
+	"encoding/json"
 	"hash/fnv"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/telemetry"
 	"golang.org/x/time/rate"
 )
+
+// Middleware wraps an http.Handler with cross-cutting behavior.
+type Middleware func(http.Handler) http.Handler
+
+// Chain composes middlewares so mws[0] is the outermost wrapper.
+func Chain(h http.Handler, mws ...Middleware) http.Handler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		if mws[i] != nil {
+			h = mws[i](h)
+		}
+	}
+	return h
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		first = strings.TrimSpace(first)
+		if addr, err := netip.ParseAddr(first); err == nil {
+			return addr.String()
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.String()
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	if !sr.wroteHeader {
+		sr.status = code
+		sr.wroteHeader = true
+		sr.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	return sr.ResponseWriter.Write(b)
+}
+
+// Unwrap exposes the underlying http.ResponseWriter for http.ResponseController.
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
 
 const (
 	rateLimiterTTL          = 5 * time.Minute
@@ -39,106 +115,124 @@ func shardIndex(key string) uint32 {
 
 // CompassionateRateLimiter enforces a per-client IP token bucket with sharded
 // bounded lazy cleanup so no single caller can starve the rest of the community.
-func CompassionateRateLimiter(r rate.Limit, b int) gin.HandlerFunc {
+func CompassionateRateLimiter(r rate.Limit, b int) Middleware {
 	var shards [numRateLimiterShards]rateLimiterShard
 	for i := range shards {
 		shards[i].clients = make(map[string]*clientBucket)
 	}
 
-	return func(c *gin.Context) {
-		key := c.ClientIP()
-		now := time.Now()
-		shard := &shards[shardIndex(key)]
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			key := clientIP(req)
+			now := time.Now()
+			shard := &shards[shardIndex(key)]
 
-		shard.mu.Lock()
-		shard.requests++
-		if shard.requests%rateLimiterCleanupEvery == 0 || len(shard.clients) >= shardMaxClients {
-			for k, bucket := range shard.clients {
-				if now.Sub(bucket.lastSeen) > rateLimiterTTL {
-					delete(shard.clients, k)
-				}
-			}
-		}
-
-		bucket, exists := shard.clients[key]
-		if !exists {
-			if len(shard.clients) >= shardMaxClients {
-				// Evict the oldest bucket when at hard capacity.
-				var oldestKey string
-				var oldestTime time.Time
-				for k, v := range shard.clients {
-					if oldestKey == "" || v.lastSeen.Before(oldestTime) {
-						oldestKey = k
-						oldestTime = v.lastSeen
+			shard.mu.Lock()
+			shard.requests++
+			if shard.requests%rateLimiterCleanupEvery == 0 || len(shard.clients) >= shardMaxClients {
+				for k, bucket := range shard.clients {
+					if now.Sub(bucket.lastSeen) > rateLimiterTTL {
+						delete(shard.clients, k)
 					}
 				}
-				if oldestKey != "" {
-					delete(shard.clients, oldestKey)
+			}
+
+			bucket, exists := shard.clients[key]
+			if !exists {
+				if len(shard.clients) >= shardMaxClients {
+					var oldestKey string
+					var oldestTime time.Time
+					for k, v := range shard.clients {
+						if oldestKey == "" || v.lastSeen.Before(oldestTime) {
+							oldestKey = k
+							oldestTime = v.lastSeen
+						}
+					}
+					if oldestKey != "" {
+						delete(shard.clients, oldestKey)
+					}
 				}
+				bucket = &clientBucket{limiter: rate.NewLimiter(r, b)}
+				shard.clients[key] = bucket
 			}
-			bucket = &clientBucket{limiter: rate.NewLimiter(r, b)}
-			shard.clients[key] = bucket
-		}
-		bucket.lastSeen = now
-		allowed := bucket.limiter.Allow()
-		shard.mu.Unlock()
+			bucket.lastSeen = now
+			allowed := bucket.limiter.Allow()
+			shard.mu.Unlock()
 
-		if !allowed {
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "The community's kindness is currently overflowing! Please wait a moment while we make more room for your beautiful grievance.",
-				"path":  c.Request.URL.Path,
-			})
-			return
-		}
-		c.Next()
+			if !allowed {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"error": "The community's kindness is currently overflowing! Please wait a moment while we make more room for your beautiful grievance.",
+					"path":  req.URL.Path,
+				})
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
 	}
 }
 
-func Logger(logger *slog.Logger) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		start := time.Now()
-		path := c.Request.URL.Path
-		raw := c.Request.URL.RawQuery
-		c.Next()
-		if raw != "" {
-			path = path + "?" + raw
-		}
-		logger.Info("request",
-			"request_id", c.GetString("RequestID"),
-			"status", c.Writer.Status(),
-			"method", c.Request.Method,
-			"path", path,
-			"ip", c.ClientIP(),
-			"latency", time.Since(start),
-			"user-agent", c.Request.UserAgent(),
-		)
+// Recovery catches panics in downstream handlers and returns a JSON 500 response.
+func Recovery(logger *slog.Logger) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if logger != nil {
+						logger.ErrorContext(r.Context(), "panic recovered", "panic", rec, "path", r.URL.Path)
+					}
+					resp := map[string]any{
+						"error": "An unexpected error occurred in the system.",
+						"path":  r.URL.Path,
+					}
+					if reqID := telemetry.RequestIDFromContext(r.Context()); reqID != "" {
+						resp["request_id"] = reqID
+					}
+					writeJSON(w, http.StatusInternalServerError, resp)
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
-func RequestID() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		requestID := c.Request.Header.Get("X-Request-ID")
-		if requestID == "" {
-			requestID = uuid.New().String()
-		}
-		c.Set("RequestID", requestID)
-		c.Writer.Header().Set("X-Request-ID", requestID)
-		c.Next()
+// Logger records structured request metadata via slog.InfoContext.
+func Logger(logger *slog.Logger) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			path := r.URL.Path
+			if r.URL.RawQuery != "" {
+				path = path + "?" + r.URL.RawQuery
+			}
+
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+
+			if logger != nil {
+				logger.InfoContext(r.Context(), "request",
+					"status", rec.status,
+					"method", r.Method,
+					"path", path,
+					"ip", clientIP(r),
+					"latency", time.Since(start),
+					"user-agent", r.UserAgent(),
+				)
+			}
+		})
 	}
 }
 
-func ErrorHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Next()
-		if len(c.Errors) > 0 {
-			resp := gin.H{
-				"error": "An unexpected error occurred in the system.",
-				"path":  c.Request.URL.Path,
+// RequestID ensures every request has an X-Request-ID header and typed context value.
+func RequestID() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestID := r.Header.Get("X-Request-ID")
+			if requestID == "" {
+				requestID = uuid.NewString()
 			}
-			if requestID := c.GetString("RequestID"); requestID != "" {
-				resp["request_id"] = requestID
-			}
-			c.JSON(http.StatusInternalServerError, resp)
-		}
+			ctx := telemetry.WithRequestID(r.Context(), requestID)
+			w.Header().Set("X-Request-ID", requestID)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
 	}
 }

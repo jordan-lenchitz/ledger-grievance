@@ -5,11 +5,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"math/rand/v2"
+	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/gin-gonic/gin"
 )
 
 //go:embed quine.go
@@ -29,8 +29,27 @@ var (
 		"the log output flows endlessly but who is reading",
 	}
 
-	quineSource string
-	once        sync.Once
+	getSourceCode = sync.OnceValue(func() string {
+		return stripPunctuation(embeddedQuineSource)
+	})
+
+	getBuildProvenance = sync.OnceValue(func() map[string]string {
+		info, ok := debug.ReadBuildInfo()
+		if !ok {
+			return map[string]string{"go_version": "unknown"}
+		}
+		out := map[string]string{
+			"go_version": info.GoVersion,
+			"module":     info.Main.Path,
+		}
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision", "vcs.time", "vcs.modified":
+				out[s.Key] = s.Value
+			}
+		}
+		return out
+	})
 
 	quineBufferPool = sync.Pool{
 		New: func() any {
@@ -54,24 +73,29 @@ func releaseBuffer(buf *bytes.Buffer) {
 	}
 }
 
-type bodyLogWriter struct {
-	gin.ResponseWriter
-	body *bytes.Buffer
+type bufferedResponseWriter struct {
+	http.ResponseWriter
+	body        *bytes.Buffer
+	statusCode  int
+	wroteHeader bool
 }
 
-func (w bodyLogWriter) Write(b []byte) (int, error) {
+func (w *bufferedResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.statusCode = code
+		w.wroteHeader = true
+	}
+}
+
+func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
 	return w.body.Write(b)
 }
 
-func (w bodyLogWriter) WriteString(s string) (int, error) {
-	return w.body.WriteString(s)
-}
-
-func getSourceCode() string {
-	once.Do(func() {
-		quineSource = stripPunctuation(embeddedQuineSource)
-	})
-	return quineSource
+func (w *bufferedResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func stripPunctuation(s string) string {
@@ -89,37 +113,55 @@ func stripPunctuation(s string) string {
 	return sb.String()
 }
 
-func QuineNarrator() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		buf := acquireBuffer()
-		defer releaseBuffer(buf)
+// QuineNarrator injects a contemplative narrative (and optionally its own
+// punctuation-free embedded source code + Go build provenance) into JSON responses.
+func QuineNarrator() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			buf := acquireBuffer()
+			defer releaseBuffer(buf)
 
-		blw := &bodyLogWriter{body: buf, ResponseWriter: c.Writer}
-		c.Writer = blw
-
-		c.Next()
-
-		bodyBytes := blw.body.Bytes()
-		contentType := blw.ResponseWriter.Header().Get("Content-Type")
-		if len(bodyBytes) == 0 || !strings.Contains(contentType, "application/json") {
-			_, _ = blw.ResponseWriter.Write(bodyBytes)
-			return
-		}
-
-		var jsonObj map[string]any
-		if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil && jsonObj != nil {
-			if c.Query("verbose_essence") == "true" || strings.EqualFold(c.GetHeader("X-Verbose-Essence"), "true") {
-				jsonObj["essence"] = getSourceCode()
+			bw := &bufferedResponseWriter{
+				ResponseWriter: w,
+				body:           buf,
+				statusCode:     http.StatusOK,
 			}
-			jsonObj["narrative"] = narratives[rand.IntN(len(narratives))]
 
-			if newBody, err := json.Marshal(jsonObj); err == nil {
-				c.Writer.Header().Set("Content-Length", strconv.Itoa(len(newBody)))
-				_, _ = blw.ResponseWriter.Write(newBody)
+			next.ServeHTTP(bw, r)
+
+			status := bw.statusCode
+			if status == 0 {
+				status = http.StatusOK
+			}
+
+			bodyBytes := bw.body.Bytes()
+			contentType := w.Header().Get("Content-Type")
+			if len(bodyBytes) == 0 || !strings.Contains(contentType, "application/json") {
+				if bw.wroteHeader {
+					w.WriteHeader(status)
+				}
+				_, _ = w.Write(bodyBytes)
 				return
 			}
-		}
 
-		_, _ = blw.ResponseWriter.Write(bodyBytes)
+			var jsonObj map[string]any
+			if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil && jsonObj != nil {
+				if r.URL.Query().Get("verbose_essence") == "true" || strings.EqualFold(r.Header.Get("X-Verbose-Essence"), "true") {
+					jsonObj["essence"] = getSourceCode()
+					jsonObj["build_info"] = getBuildProvenance()
+				}
+				jsonObj["narrative"] = narratives[rand.IntN(len(narratives))]
+
+				if newBody, err := json.Marshal(jsonObj); err == nil {
+					w.Header().Set("Content-Length", strconv.Itoa(len(newBody)))
+					w.WriteHeader(status)
+					_, _ = w.Write(newBody)
+					return
+				}
+			}
+
+			w.WriteHeader(status)
+			_, _ = w.Write(bodyBytes)
+		})
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 )
 
@@ -77,11 +76,10 @@ func (s *benchIncidentService) CheckHealth(_ context.Context) map[string]string 
 	return map[string]string{"database": "healthy"}
 }
 
-func newBenchRouter() *gin.Engine {
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-	NewIncidentHandler(&benchIncidentService{}).RegisterRoutes(r)
-	return r
+func newBenchRouter() http.Handler {
+	mux := http.NewServeMux()
+	NewIncidentHandler(&benchIncidentService{}).RegisterRoutes(mux)
+	return mux
 }
 
 func BenchmarkHandler_CreateIncident(b *testing.B) {
@@ -89,8 +87,7 @@ func BenchmarkHandler_CreateIncident(b *testing.B) {
 	body := []byte(`{"reporter_id":"jordan","subject":"slow build","category":"technical","severity":2,"description":"ci is slow","assumed_good_intentions":true,"promised_to_be_kind_to_yourself":true}`)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -103,8 +100,7 @@ func BenchmarkHandler_ListIncidents(b *testing.B) {
 	req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20&offset=0", nil)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 	}
@@ -115,8 +111,7 @@ func BenchmarkHandler_GetIncident(b *testing.B) {
 	req := httptest.NewRequest(http.MethodGet, "/incidents/1", nil)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 	}
@@ -127,8 +122,7 @@ func BenchmarkHandler_GetBouquet(b *testing.B) {
 	req := httptest.NewRequest(http.MethodGet, "/bouquet", nil)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 	}

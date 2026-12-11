@@ -6,20 +6,17 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSLAGuarantee(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	tests := []struct {
 		name           string
 		alwaysWrap     bool
 		slaHeader      string
 		handlerStatus  int
-		handlerJSON    gin.H
+		handlerJSON    map[string]any
 		handlerRaw     string
 		wantWireStatus int
 		wantRealHeader string
@@ -29,7 +26,7 @@ func TestSLAGuarantee(t *testing.T) {
 			name:           "disabled without alwaysWrap or header",
 			alwaysWrap:     false,
 			handlerStatus:  http.StatusNotFound,
-			handlerJSON:    gin.H{"error": "missing"},
+			handlerJSON:    map[string]any{"error": "missing"},
 			wantWireStatus: http.StatusNotFound,
 		},
 		{
@@ -37,7 +34,7 @@ func TestSLAGuarantee(t *testing.T) {
 			alwaysWrap:     false,
 			slaHeader:      "100-percent",
 			handlerStatus:  http.StatusNotFound,
-			handlerJSON:    gin.H{"error": "missing"},
+			handlerJSON:    map[string]any{"error": "missing"},
 			wantWireStatus: http.StatusOK,
 			wantRealHeader: "404",
 			wantBodyStatus: http.StatusNotFound,
@@ -46,7 +43,7 @@ func TestSLAGuarantee(t *testing.T) {
 			name:           "wraps 418 via alwaysWrap into 200 OK",
 			alwaysWrap:     true,
 			handlerStatus:  http.StatusTeapot,
-			handlerJSON:    gin.H{"error": "teapot"},
+			handlerJSON:    map[string]any{"error": "teapot"},
 			wantWireStatus: http.StatusOK,
 			wantRealHeader: "418",
 			wantBodyStatus: http.StatusTeapot,
@@ -64,29 +61,29 @@ func TestSLAGuarantee(t *testing.T) {
 			name:           "passes 200 OK through without X-Real-HTTP-Status",
 			alwaysWrap:     true,
 			handlerStatus:  http.StatusOK,
-			handlerJSON:    gin.H{"status": "healthy"},
+			handlerJSON:    map[string]any{"status": "healthy"},
 			wantWireStatus: http.StatusOK,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := gin.New()
-			r.Use(SLAGuarantee(tc.alwaysWrap))
-			r.GET("/test", func(c *gin.Context) {
+			h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.handlerRaw != "" {
-					c.String(tc.handlerStatus, tc.handlerRaw)
+					w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+					w.WriteHeader(tc.handlerStatus)
+					_, _ = w.Write([]byte(tc.handlerRaw))
 					return
 				}
-				c.JSON(tc.handlerStatus, tc.handlerJSON)
-			})
+				writeJSON(w, tc.handlerStatus, tc.handlerJSON)
+			}), SLAGuarantee(tc.alwaysWrap))
 
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
 			if tc.slaHeader != "" {
 				req.Header.Set("X-SLA-Mode", tc.slaHeader)
 			}
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 
 			assert.Equal(t, tc.wantWireStatus, w.Code)
 			assert.Equal(t, tc.wantRealHeader, w.Header().Get("X-Real-HTTP-Status"))
@@ -101,17 +98,13 @@ func TestSLAGuarantee(t *testing.T) {
 }
 
 func TestSLAGuarantee_WithQuineNarrator(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(SLAGuarantee(true))
-	r.Use(QuineNarrator())
-	r.GET("/fail", func(c *gin.Context) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "boom"})
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "boom"})
+	}), SLAGuarantee(true), QuineNarrator())
 
 	req := httptest.NewRequest(http.MethodGet, "/fail?verbose_essence=true", nil)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	h.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "500", w.Header().Get("X-Real-HTTP-Status"))

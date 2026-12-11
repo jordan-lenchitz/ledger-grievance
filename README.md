@@ -4,7 +4,7 @@ an institutional-friction-enabled grievance journal
 > see `go-app/readme.md` for full technical and architectural details
 
 ## core concepts
-- **go api** for easy incident management
+- **go api** built on pure standard library `net/http` (`ServeMux` method/path patterns, composable `http.Handler` middleware, embedded SQL migrations and OpenAPI spec) for easy incident management
 - **native cli** for interacting with the ledger
 - **institutional metaphors** implement specific wholesome support features reflecting the best of humanity
     1. **the kindness promise** means you must promise to be kind to yourself or we will gently remind you that your well-being is our top priority
@@ -30,7 +30,7 @@ an institutional-friction-enabled grievance journal
     21. **sub second precondition pedantry** rejecting 1 second resolution `if-unmodified-since` headers with `412 precondition failed` and requiring nanosecond exact `x-nanosecond-epoch` timestamps before mutating history
 
 ## robust testing
-our system is verified by a massive suite of table driven tests that demonstrate our commitment to bureaucratic excellence by mocking the go pkg api with httptest and validating every single wholesome note and status transition to ensure that your happiness is mathematically guaranteed and consistently delivered across all seven layers of institutional support. we also utilize **fuzz testing** to ensure no edge cases panic our systems (including infinite patience fuzzing of our middleware), and **testcontainers** for fully isolated integration testing against live mariadb instances! we have also enhanced our middleware testing to account for anatta (not-self), anicca (impermanence), sunnata (openness) and karuna (compassion) so that our routing may be balanced
+our system is verified by a massive suite of table driven tests that demonstrate our commitment to bureaucratic excellence by mocking the go pkg api with httptest, deterministic `testing/synctest` virtual-clock concurrency tests, and validating every single wholesome note and status transition to ensure that your happiness is mathematically guaranteed and consistently delivered across all seven layers of institutional support. we also utilize **fuzz testing** to ensure no edge cases panic our systems (including infinite patience fuzzing of our middleware), and **testcontainers** for fully isolated integration testing against live mariadb instances! we have also enhanced our middleware testing to account for anatta (not-self), anicca (impermanence), sunnata (openness) and karuna (compassion) so that our routing may be balanced
 
 ## how to get started
 1. **api**: see `go-app/readme.md` for setup, migrations, and ci/cd details.

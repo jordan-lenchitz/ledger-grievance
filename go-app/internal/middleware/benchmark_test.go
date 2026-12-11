@@ -9,114 +9,93 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"golang.org/x/time/rate"
 )
 
-func init() {
-	gin.SetMode(gin.ReleaseMode)
-}
-
 func BenchmarkQuineNarrator(b *testing.B) {
 	b.Run("StandardJSON", func(b *testing.B) {
-		r := gin.New()
-		r.Use(QuineNarrator())
-		r.GET("/test", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"id": 1, "status": "reported"})
-		})
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"id": 1, "status": "reported"})
+		}), QuineNarrator())
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 
 	b.Run("VerboseEssence", func(b *testing.B) {
-		r := gin.New()
-		r.Use(QuineNarrator())
-		r.GET("/test", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"id": 1, "status": "reported"})
-		})
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"id": 1, "status": "reported"})
+		}), QuineNarrator())
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		req.Header.Set("X-Verbose-Essence", "true")
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 
 	b.Run("NonJSON", func(b *testing.B) {
-		r := gin.New()
-		r.Use(QuineNarrator())
-		r.GET("/test", func(c *gin.Context) {
-			c.String(http.StatusOK, "healthy")
-		})
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("healthy"))
+		}), QuineNarrator())
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 }
 
 func BenchmarkSLAGuarantee(b *testing.B) {
 	b.Run("PassThrough200", func(b *testing.B) {
-		r := gin.New()
-		r.Use(SLAGuarantee(true))
-		r.GET("/test", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"status": "healthy"})
-		})
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "healthy"})
+		}), SLAGuarantee(true))
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 
 	b.Run("WrappedError", func(b *testing.B) {
-		r := gin.New()
-		r.Use(SLAGuarantee(true))
-		r.GET("/test", func(c *gin.Context) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
-		})
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+		}), SLAGuarantee(true))
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 }
 
 func BenchmarkStrictAccept(b *testing.B) {
-	r := gin.New()
-	r.Use(StrictAccept())
-	r.POST("/incidents", func(c *gin.Context) {
-		c.Status(http.StatusCreated)
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}), StrictAccept())
 
 	b.Run("Pass", func(b *testing.B) {
 		req := httptest.NewRequest(http.MethodPost, "/incidents", nil)
 		req.Header.Set("Accept", RequiredAcceptMediaType)
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 
@@ -124,41 +103,36 @@ func BenchmarkStrictAccept(b *testing.B) {
 		req := httptest.NewRequest(http.MethodPost, "/incidents", nil)
 		req.Header.Set("Accept", "application/json")
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 }
 
 func BenchmarkContentGatekeeper(b *testing.B) {
-	r := gin.New()
-	r.Use(ContentGatekeeper())
-	r.POST("/incidents", func(c *gin.Context) {
-		c.Status(http.StatusCreated)
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}), ContentGatekeeper())
 
 	cleanBody := []byte(`{"subject":"slow build","description":"ci takes too long"}`)
 	teapotBody := []byte(`{"subject":"coffee machine","description":"no espresso left"}`)
 
 	b.Run("Clean", func(b *testing.B) {
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(cleanBody))
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 
 	b.Run("TeapotRejected", func(b *testing.B) {
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(teapotBody))
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 		}
 	})
 }
@@ -167,31 +141,26 @@ func BenchmarkSubSecondPrecondition(b *testing.B) {
 	recorded := time.Unix(1700000000, 123456789)
 	epoch := fmt.Sprintf("%d", recorded.UnixNano())
 
-	r := gin.New()
-	r.Use(SubSecondPrecondition(func(_ context.Context, _ uint64) (time.Time, error) {
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), SubSecondPrecondition(func(_ context.Context, _ uint64) (time.Time, error) {
 		return recorded, nil
 	}))
-	r.PATCH("/incidents/:id", func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
 
 	req := httptest.NewRequest(http.MethodPatch, "/incidents/1", nil)
 	req.Header.Set("X-Nanosecond-Epoch", epoch)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
+		h.ServeHTTP(w, req)
 	}
 }
 
 func BenchmarkCompassionateRateLimiter_Parallel(b *testing.B) {
-	r := gin.New()
-	r.Use(CompassionateRateLimiter(rate.Limit(1e9), 1000000))
-	r.GET("/incidents", func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), CompassionateRateLimiter(rate.Limit(1e9), 1000000))
 
 	ips := make([]string, 64)
 	for i := range ips {
@@ -206,26 +175,24 @@ func BenchmarkCompassionateRateLimiter_Parallel(b *testing.B) {
 			req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
 			req.RemoteAddr = ips[i&63]
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, req)
+			h.ServeHTTP(w, req)
 			i++
 		}
 	})
 }
 
 func TestStrictAccept_GetFastPathAllocs(t *testing.T) {
-	r := gin.New()
-	r.Use(StrictAccept())
-	r.GET("/incidents", func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), StrictAccept())
 
 	req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
 	w := httptest.NewRecorder()
 	allocs := testing.AllocsPerRun(100, func() {
 		w.Body.Reset()
-		r.ServeHTTP(w, req)
+		h.ServeHTTP(w, req)
 	})
-	if allocs > 4 {
-		t.Fatalf("expected <= 4 allocs on GET fast path, got %.1f", allocs)
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocs on GET fast path, got %.1f", allocs)
 	}
 }

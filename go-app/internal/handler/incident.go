@@ -1,149 +1,194 @@
 package handler
 
 import (
-	"database/sql"
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 
-	"github.com/gin-gonic/gin"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/domain"
 	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/service"
+	"github.com/jordan-lenchitz/ledger-grievance/go-app/internal/telemetry"
 )
 
-type IncidentHandler struct {
-	svc service.IncidentService
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
+
+// IncidentService is the consumer-defined service contract required by IncidentHandler.
+type IncidentService interface {
+	CreateIncident(ctx context.Context, req domain.IncidentCreate) (*domain.Incident, error)
+	GetIncident(ctx context.Context, id uint64) (*domain.Incident, error)
+	ListIncidents(ctx context.Context, params domain.ListParams) (domain.ListResult, error)
+	PatchIncident(ctx context.Context, id uint64, patch domain.IncidentPatch) (*domain.Incident, error)
+	ArchiveIncident(ctx context.Context, id uint64) error
+	GetWholesomeCompliment(ctx context.Context) (string, error)
+	GetGopherWisdom(ctx context.Context) (string, error)
+	GetWholesomeBouquet(ctx context.Context) (*domain.WholesomeBouquet, error)
+	VouchIncident(ctx context.Context, id uint64) error
+	CheckHealth(ctx context.Context) map[string]string
 }
 
-func NewIncidentHandler(svc service.IncidentService) *IncidentHandler {
+type IncidentHandler struct {
+	svc IncidentService
+}
+
+func NewIncidentHandler(svc IncidentService) *IncidentHandler {
 	return &IncidentHandler{svc: svc}
 }
 
-func (h *IncidentHandler) RegisterRoutes(r *gin.Engine) {
-	r.POST("/incidents", h.CreateIncident)
-	r.GET("/incidents", h.ListIncidents)
-	r.GET("/incidents/:id", h.GetIncident)
-	r.PATCH("/incidents/:id", h.PatchIncident)
-	r.DELETE("/incidents/:id", h.ArchiveIncident)
-	r.GET("/compliments", h.GetCompliment)
-	r.GET("/wisdom", h.GetWisdom)
-	r.GET("/bouquet", h.GetBouquet)
-	r.POST("/incidents/:id/vouch", h.VouchIncident)
-	r.GET("/health/deep", h.GetDeepHealth)
+// RegisterRoutes mounts all incident and wellness endpoints onto a stdlib ServeMux.
+func (h *IncidentHandler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /incidents", h.CreateIncident)
+	mux.HandleFunc("GET /incidents", h.ListIncidents)
+	mux.HandleFunc("GET /incidents/{id}", h.GetIncident)
+	mux.HandleFunc("PATCH /incidents/{id}", h.PatchIncident)
+	mux.HandleFunc("DELETE /incidents/{id}", h.ArchiveIncident)
+	mux.HandleFunc("POST /incidents/{id}/vouch", h.VouchIncident)
+	mux.HandleFunc("GET /compliments", h.GetCompliment)
+	mux.HandleFunc("GET /wisdom", h.GetWisdom)
+	mux.HandleFunc("GET /bouquet", h.GetBouquet)
+	mux.HandleFunc("GET /health/deep", h.GetDeepHealth)
 }
 
-func parseIDParam(c *gin.Context) (uint64, bool) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return &domain.ValidationError{Field: "body", Message: "request body is required"}
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseIDParam(w http.ResponseWriter, r *http.Request) (uint64, bool) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "Invalid ID format",
+			"path":  r.URL.Path,
+		})
 		return 0, false
 	}
 	return id, true
 }
 
-func respondWithError(c *gin.Context, err error) {
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Incident not found", "path": c.Request.URL.Path})
-		return
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "Incident not found",
+			"path":  r.URL.Path,
+		})
+	case errors.Is(err, domain.ErrInvalidInput),
+		errors.Is(err, service.ErrAssumeGoodIntentions),
+		errors.Is(err, service.ErrMustBeKind):
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+			"path":  r.URL.Path,
+		})
+	case errors.Is(err, service.ErrAccommodationLost):
+		writeJSON(w, http.StatusTeapot, map[string]any{
+			"error": err.Error(),
+			"path":  r.URL.Path,
+		})
+	default:
+		resp := map[string]any{
+			"error": "An unexpected error occurred in the system.",
+			"path":  r.URL.Path,
+		}
+		if reqID := telemetry.RequestIDFromContext(r.Context()); reqID != "" {
+			resp["request_id"] = reqID
+		}
+		writeJSON(w, http.StatusInternalServerError, resp)
 	}
-	_ = c.Error(err)
 }
 
-// CreateIncident
-// @Summary Create a new incident
-// @Description Files a new grievance incident with institutional kindness checks, pkg.go.dev support, and strict compliance headers.
-// @Tags incidents
-// @Accept json
-// @Produce json
-// @Param Accept header string true "Exact vendor media type required when STRICT_COMPLIANCE=true" default(application/vnd.ledger-grievance.v1+json; charset=utf-8)
-// @Param X-SLA-Mode header string false "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK"
-// @Param X-Verbose-Essence header string false "Set to 'true' to include embedded quine source essence"
-// @Param incident body domain.IncidentCreate true "Incident request"
-// @Success 201 {object} domain.Incident
-// @Failure 400 {object} map[string]any
-// @Failure 406 {object} map[string]any
-// @Failure 418 {object} map[string]any
-// @Failure 429 {object} map[string]any
-// @Failure 451 {object} map[string]any
-// @Failure 500 {object} map[string]any
-// @Router /incidents [post]
-func (h *IncidentHandler) CreateIncident(c *gin.Context) {
+func (h *IncidentHandler) CreateIncident(w http.ResponseWriter, r *http.Request) {
 	var payload domain.IncidentCreate
-	if err := c.ShouldBindJSON(&payload); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "path": c.Request.URL.Path})
+	if err := decodeJSON(w, r, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+			"path":  r.URL.Path,
+		})
+		return
+	}
+	if err := payload.Validate(); err != nil {
+		writeError(w, r, err)
 		return
 	}
 
-	incident, err := h.svc.CreateIncident(c.Request.Context(), payload)
+	incident, err := h.svc.CreateIncident(r.Context(), payload)
 	if err != nil {
-		if errors.Is(err, service.ErrAssumeGoodIntentions) || errors.Is(err, service.ErrMustBeKind) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "path": c.Request.URL.Path})
-			return
-		}
-		if errors.Is(err, service.ErrAccommodationLost) {
-			c.JSON(http.StatusTeapot, gin.H{"error": err.Error(), "path": c.Request.URL.Path})
-			return
-		}
-		_ = c.Error(err)
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusCreated, incident)
+	writeJSON(w, http.StatusCreated, incident)
 }
 
-// ListIncidents
-// @Summary List incidents
-// @Tags incidents
-// @Produce json
-// @Param reporter_id query string false "Reporter ID"
-// @Param status query string false "Status"
-// @Param category query string false "Category"
-// @Param q query string false "Search query"
-// @Param limit query int false "Limit"
-// @Param offset query int false "Offset"
-// @Success 200 {object} domain.ListResult
-// @Failure 500 {object} map[string]any
-// @Router /incidents [get]
-func (h *IncidentHandler) ListIncidents(c *gin.Context) {
-	limitStr := c.DefaultQuery("limit", "50")
-	limit, err := strconv.Atoi(limitStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid limit parameter", "path": c.Request.URL.Path})
-		return
+func (h *IncidentHandler) ListIncidents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	limit := 50
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "Invalid limit parameter",
+				"path":  r.URL.Path,
+			})
+			return
+		}
+		limit = parsed
 	}
 
-	offsetStr := c.DefaultQuery("offset", "0")
-	offset, err := strconv.Atoi(offsetStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid offset parameter", "path": c.Request.URL.Path})
-		return
+	offset := 0
+	if rawOffset := q.Get("offset"); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "Invalid offset parameter",
+				"path":  r.URL.Path,
+			})
+			return
+		}
+		offset = parsed
 	}
 
-	if limit < 1 {
-		limit = 1
-	} else if limit > 200 {
-		limit = 200
-	}
-	if offset < 0 {
-		offset = 0
-	}
+	limit = min(max(limit, 1), 200)
+	offset = max(offset, 0)
 
 	params := domain.ListParams{
-		ReporterID: c.Query("reporter_id"),
-		Status:     c.Query("status"),
-		Category:   c.Query("category"),
-		Query:      c.Query("q"),
+		ReporterID: q.Get("reporter_id"),
+		Status:     q.Get("status"),
+		Category:   q.Get("category"),
+		Query:      q.Get("q"),
 		Limit:      limit,
 		Offset:     offset,
 	}
 
-	result, err := h.svc.ListIncidents(c.Request.Context(), params)
+	result, err := h.svc.ListIncidents(r.Context(), params)
 	if err != nil {
-		_ = c.Error(err)
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"data": result.Data,
 		"meta": map[string]any{
 			"total":  result.Total,
@@ -154,191 +199,112 @@ func (h *IncidentHandler) ListIncidents(c *gin.Context) {
 	})
 }
 
-// GetIncident
-// @Summary Get a specific incident
-// @Description Retrieves an incident by numeric ID, including its recorded_at timestamp for sub-second preconditions.
-// @Tags incidents
-// @Produce json
-// @Param id path int true "Incident ID"
-// @Param X-SLA-Mode header string false "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK"
-// @Param X-Verbose-Essence header string false "Set to 'true' to include embedded quine source essence"
-// @Success 200 {object} domain.Incident
-// @Failure 400 {object} map[string]any
-// @Failure 404 {object} map[string]any
-// @Failure 500 {object} map[string]any
-// @Router /incidents/{id} [get]
-func (h *IncidentHandler) GetIncident(c *gin.Context) {
-	id, ok := parseIDParam(c)
+func (h *IncidentHandler) GetIncident(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseIDParam(w, r)
 	if !ok {
 		return
 	}
 
-	incident, err := h.svc.GetIncident(c.Request.Context(), id)
+	incident, err := h.svc.GetIncident(r.Context(), id)
 	if err != nil {
-		respondWithError(c, err)
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, incident)
+	writeJSON(w, http.StatusOK, incident)
 }
 
-// PatchIncident
-// @Summary Patch an existing incident
-// @Description Updates fields on an incident and appends a healing note. Requires strict Accept and nanosecond-exact X-Nanosecond-Epoch when STRICT_COMPLIANCE=true.
-// @Tags incidents
-// @Accept json
-// @Produce json
-// @Param id path int true "Incident ID"
-// @Param Accept header string true "Exact vendor media type required when STRICT_COMPLIANCE=true" default(application/vnd.ledger-grievance.v1+json; charset=utf-8)
-// @Param X-Nanosecond-Epoch header string true "Exact Unix nanosecond timestamp matching incident recorded_at"
-// @Param X-SLA-Mode header string false "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK"
-// @Param patch body domain.IncidentPatch true "Incident patch fields"
-// @Success 200 {object} domain.Incident
-// @Failure 400 {object} map[string]any
-// @Failure 404 {object} map[string]any
-// @Failure 406 {object} map[string]any
-// @Failure 412 {object} map[string]any
-// @Failure 500 {object} map[string]any
-// @Router /incidents/{id} [patch]
-func (h *IncidentHandler) PatchIncident(c *gin.Context) {
-	id, ok := parseIDParam(c)
+func (h *IncidentHandler) PatchIncident(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseIDParam(w, r)
 	if !ok {
 		return
 	}
 
 	var payload domain.IncidentPatch
-	if err := c.ShouldBindJSON(&payload); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "path": c.Request.URL.Path})
+	if err := decodeJSON(w, r, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+			"path":  r.URL.Path,
+		})
+		return
+	}
+	if err := payload.Validate(); err != nil {
+		writeError(w, r, err)
 		return
 	}
 
-	incident, err := h.svc.PatchIncident(c.Request.Context(), id, payload)
+	incident, err := h.svc.PatchIncident(r.Context(), id, payload)
 	if err != nil {
-		respondWithError(c, err)
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, incident)
+	writeJSON(w, http.StatusOK, incident)
 }
 
-// ArchiveIncident
-// @Summary Archive and GDPR-tombstone an incident
-// @Description Redacts subject and description, preserves was_forgotten and SHA-256 original_hash, and increments gdpr_erasures_total.
-// @Tags incidents
-// @Produce json
-// @Param id path int true "Incident ID"
-// @Param Accept header string true "Exact vendor media type required when STRICT_COMPLIANCE=true" default(application/vnd.ledger-grievance.v1+json; charset=utf-8)
-// @Param X-Nanosecond-Epoch header string true "Exact Unix nanosecond timestamp matching incident recorded_at"
-// @Param X-SLA-Mode header string false "Set to '100-percent' to wrap non-200 responses into synthetic 200 OK"
-// @Success 200 {object} map[string]any
-// @Failure 400 {object} map[string]any
-// @Failure 404 {object} map[string]any
-// @Failure 406 {object} map[string]any
-// @Failure 412 {object} map[string]any
-// @Failure 500 {object} map[string]any
-// @Router /incidents/{id} [delete]
-func (h *IncidentHandler) ArchiveIncident(c *gin.Context) {
-	id, ok := parseIDParam(c)
+func (h *IncidentHandler) ArchiveIncident(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseIDParam(w, r)
 	if !ok {
 		return
 	}
 
-	if err := h.svc.ArchiveIncident(c.Request.Context(), id); err != nil {
-		respondWithError(c, err)
+	if err := h.svc.ArchiveIncident(r.Context(), id); err != nil {
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"id": id, "status": domain.StatusArchived})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":     id,
+		"status": domain.StatusArchived,
+	})
 }
 
-// GetCompliment
-// @Summary Receive a wholesome compliment
-// @Description Generates a wholesome developer compliment backed by pkg.go.dev packages.
-// @Tags wellness
-// @Produce json
-// @Success 200 {object} map[string]string
-// @Failure 500 {object} map[string]any
-// @Router /compliments [get]
-func (h *IncidentHandler) GetCompliment(c *gin.Context) {
-	compliment, err := h.svc.GetWholesomeCompliment(c.Request.Context())
+func (h *IncidentHandler) GetCompliment(w http.ResponseWriter, r *http.Request) {
+	compliment, err := h.svc.GetWholesomeCompliment(r.Context())
 	if err != nil {
-		_ = c.Error(err)
+		writeError(w, r, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"compliment": compliment})
+	writeJSON(w, http.StatusOK, map[string]string{"compliment": compliment})
 }
 
-// GetWisdom
-// @Summary Seek Gopher wisdom
-// @Description Returns a wholesome Go proverb tip to brighten your day.
-// @Tags wellness
-// @Produce json
-// @Success 200 {object} map[string]string
-// @Failure 500 {object} map[string]any
-// @Router /wisdom [get]
-func (h *IncidentHandler) GetWisdom(c *gin.Context) {
-	wisdom, err := h.svc.GetGopherWisdom(c.Request.Context())
+func (h *IncidentHandler) GetWisdom(w http.ResponseWriter, r *http.Request) {
+	wisdom, err := h.svc.GetGopherWisdom(r.Context())
 	if err != nil {
-		_ = c.Error(err)
+		writeError(w, r, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"wisdom": wisdom})
+	writeJSON(w, http.StatusOK, map[string]string{"wisdom": wisdom})
 }
 
-// GetBouquet
-// @Summary Receive a wholesome package bouquet
-// @Description Returns a curated bouquet of wholesome Go packages from pkg.go.dev.
-// @Tags wellness
-// @Produce json
-// @Success 200 {object} domain.WholesomeBouquet
-// @Failure 500 {object} map[string]any
-// @Router /bouquet [get]
-func (h *IncidentHandler) GetBouquet(c *gin.Context) {
-	bouquet, err := h.svc.GetWholesomeBouquet(c.Request.Context())
+func (h *IncidentHandler) GetBouquet(w http.ResponseWriter, r *http.Request) {
+	bouquet, err := h.svc.GetWholesomeBouquet(r.Context())
 	if err != nil {
-		_ = c.Error(err)
+		writeError(w, r, err)
 		return
 	}
-	c.JSON(http.StatusOK, bouquet)
+	writeJSON(w, http.StatusOK, bouquet)
 }
 
-// VouchIncident
-// @Summary Vouch for an incident
-// @Description Adds a community solidarity vouch note to an existing grievance.
-// @Tags incidents
-// @Produce json
-// @Param id path int true "Incident ID"
-// @Param Accept header string true "Exact vendor media type required when STRICT_COMPLIANCE=true" default(application/vnd.ledger-grievance.v1+json; charset=utf-8)
-// @Success 200 {object} map[string]any
-// @Failure 400 {object} map[string]any
-// @Failure 404 {object} map[string]any
-// @Failure 406 {object} map[string]any
-// @Failure 500 {object} map[string]any
-// @Router /incidents/{id}/vouch [post]
-func (h *IncidentHandler) VouchIncident(c *gin.Context) {
-	id, ok := parseIDParam(c)
+func (h *IncidentHandler) VouchIncident(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseIDParam(w, r)
 	if !ok {
 		return
 	}
 
-	if err := h.svc.VouchIncident(c.Request.Context(), id); err != nil {
-		respondWithError(c, err)
+	if err := h.svc.VouchIncident(r.Context(), id); err != nil {
+		writeError(w, r, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"id": id, "status": "vouched"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":     id,
+		"status": "vouched",
+	})
 }
 
-// GetDeepHealth
-// @Summary Deep health check
-// @Description Verifies readiness of both MariaDB and the upstream pkg.go.dev API.
-// @Tags health
-// @Produce json
-// @Success 200 {object} map[string]any
-// @Failure 503 {object} map[string]any
-// @Router /health/deep [get]
-func (h *IncidentHandler) GetDeepHealth(c *gin.Context) {
-	status := h.svc.CheckHealth(c.Request.Context())
+func (h *IncidentHandler) GetDeepHealth(w http.ResponseWriter, r *http.Request) {
+	status := h.svc.CheckHealth(r.Context())
 
 	isHealthy := true
 	for _, v := range status {
@@ -353,7 +319,7 @@ func (h *IncidentHandler) GetDeepHealth(c *gin.Context) {
 		code = http.StatusServiceUnavailable
 	}
 
-	c.JSON(code, gin.H{
+	writeJSON(w, code, map[string]any{
 		"status":  status,
 		"overall": isHealthy,
 	})

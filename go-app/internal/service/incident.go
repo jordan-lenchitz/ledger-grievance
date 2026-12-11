@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,24 +15,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
-
-var (
-	wholesomeNotesCounter metric.Int64Counter
-	gopherWisdomCounter   metric.Int64Counter
-	gdprErasuresCounter   metric.Int64Counter
-)
-
-func init() {
-	wholesomeNotesCounter, _ = telemetry.Meter.Int64Counter("wholesome_notes_total",
-		metric.WithDescription("Total number of wholesome notes generated"),
-	)
-	gopherWisdomCounter, _ = telemetry.Meter.Int64Counter("gopher_wisdom_total",
-		metric.WithDescription("Total number of gopher wisdom tips shared"),
-	)
-	gdprErasuresCounter, _ = telemetry.Meter.Int64Counter("gdpr_erasures_total",
-		metric.WithDescription("Total number of GDPR right-to-be-forgotten tombstone erasures"),
-	)
-}
 
 var (
 	ErrAssumeGoodIntentions = errors.New("you must assume good intentions to submit a grievance; we believe in your capacity for empathy and kindness")
@@ -44,26 +27,83 @@ var (
 	bouquetKeywords    = []string{"awesome", "magic", "fun", "hug", "kindness", "gentle", "sparkle", "rainbow", "unicorn", "love", "peace", "harmony", "zen", "stability"}
 )
 
-type IncidentService interface {
-	CreateIncident(ctx context.Context, req domain.IncidentCreate) (*domain.Incident, error)
-	GetIncident(ctx context.Context, id uint64) (*domain.Incident, error)
-	ListIncidents(ctx context.Context, params domain.ListParams) (domain.ListResult, error)
-	PatchIncident(ctx context.Context, id uint64, patch domain.IncidentPatch) (*domain.Incident, error)
-	ArchiveIncident(ctx context.Context, id uint64) error
-	GetWholesomeCompliment(ctx context.Context) (string, error)
-	GetGopherWisdom(ctx context.Context) (string, error)
-	GetWholesomeBouquet(ctx context.Context) (*domain.WholesomeBouquet, error)
-	VouchIncident(ctx context.Context, id uint64) error
-	CheckHealth(ctx context.Context) map[string]string
+// IncidentStore is the consumer-defined persistence contract required by IncidentService.
+type IncidentStore interface {
+	Create(ctx context.Context, inc *domain.Incident) (uint64, error)
+	GetByID(ctx context.Context, id uint64) (*domain.Incident, error)
+	List(ctx context.Context, params domain.ListParams) (domain.ListResult, error)
+	Update(ctx context.Context, id uint64, patch domain.IncidentPatch) error
+	Archive(ctx context.Context, id uint64) error
 }
 
-type incidentService struct {
-	repo    domain.IncidentRepository
-	pkgsite PkgsiteService
+// PackageAdvisor is the consumer-defined pkg.go.dev contract required by IncidentService.
+type PackageAdvisor interface {
+	GetPackage(ctx context.Context, path string) (*domain.Package, error)
+	GetModule(ctx context.Context, path string) (*domain.Module, error)
+	GetVersions(ctx context.Context, path string) (*domain.PaginatedResponse[domain.ModuleVersion], error)
+	GetSymbols(ctx context.Context, path string) (*domain.PackageSymbols, error)
+	GetImportedBy(ctx context.Context, path string) (*domain.PackageImportedBy, error)
+	GetVulns(ctx context.Context, path string) (*domain.PaginatedResponse[domain.Vulnerability], error)
+	Search(ctx context.Context, query string) (*domain.PaginatedResponse[domain.SearchResult], error)
+	CheckHealth(ctx context.Context) error
 }
 
-func NewIncidentService(repo domain.IncidentRepository, pkgsite PkgsiteService) IncidentService {
-	return &incidentService{repo: repo, pkgsite: pkgsite}
+// IncidentOption configures an IncidentService.
+type IncidentOption func(*IncidentService)
+
+// WithMeter overrides the OpenTelemetry meter used for service counters.
+func WithMeter(m metric.Meter) IncidentOption {
+	return func(s *IncidentService) {
+		if m != nil {
+			s.meter = m
+		}
+	}
+}
+
+// WithCelebrationChance overrides the probability [0, 1] of upgrading a grievance to celebrated.
+func WithCelebrationChance(p float32) IncidentOption {
+	return func(s *IncidentService) {
+		s.celebrationChance = p
+	}
+}
+
+// IncidentService implements grievance workflows, wholesome notes, and pkg.go.dev support.
+type IncidentService struct {
+	store             IncidentStore
+	pkgsite           PackageAdvisor
+	meter             metric.Meter
+	celebrationChance float32
+
+	wholesomeNotesCounter metric.Int64Counter
+	gopherWisdomCounter   metric.Int64Counter
+	gdprErasuresCounter   metric.Int64Counter
+}
+
+// NewIncidentService returns a concrete IncidentService wired with OTel counters.
+func NewIncidentService(store IncidentStore, pkgsite PackageAdvisor, opts ...IncidentOption) *IncidentService {
+	s := &IncidentService{
+		store:             store,
+		pkgsite:           pkgsite,
+		meter:             telemetry.Meter,
+		celebrationChance: 0.25,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+
+	s.wholesomeNotesCounter, _ = s.meter.Int64Counter("wholesome_notes_total",
+		metric.WithDescription("Total number of wholesome notes generated"),
+	)
+	s.gopherWisdomCounter, _ = s.meter.Int64Counter("gopher_wisdom_total",
+		metric.WithDescription("Total number of gopher wisdom tips shared"),
+	)
+	s.gdprErasuresCounter, _ = s.meter.Int64Counter("gdpr_erasures_total",
+		metric.WithDescription("Total number of GDPR right-to-be-forgotten tombstone erasures"),
+	)
+
+	return s
 }
 
 func appendSystemNote(base, format string, args ...any) string {
@@ -77,8 +117,8 @@ func appendSystemNote(base, format string, args ...any) string {
 	return b.String()
 }
 
-func (s *incidentService) CreateIncident(ctx context.Context, req domain.IncidentCreate) (*domain.Incident, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.CreateIncident")
+func (s *IncidentService) CreateIncident(ctx context.Context, req domain.IncidentCreate) (*domain.Incident, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.CreateIncident")
 	defer span.End()
 	span.SetAttributes(attribute.String("reporter_id", req.ReporterID))
 
@@ -106,18 +146,14 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	)
 
 	if s.pkgsite != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			kindnessSearch, kindnessErr = s.pkgsite.Search(ctx, "kindness")
-		}()
+		})
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		listResult, listErr = s.repo.List(ctx, domain.ListParams{ReporterID: req.ReporterID})
-	}()
+	wg.Go(func() {
+		listResult, listErr = s.store.List(ctx, domain.ListParams{ReporterID: req.ReporterID})
+	})
 
 	wg.Wait()
 
@@ -128,12 +164,12 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 
 	if containsTrigger(req.Description) {
 		finalNotes = appendSystemNote(finalNotes, "It is completely valid to feel the way you do! Your feelings are important. Please take a 15-minute break if you can. Your mental health is more important than any code.")
-		wholesomeNotesCounter.Add(ctx, 1)
+		s.wholesomeNotesCounter.Add(ctx, 1)
 	}
 
 	wisdom, _ := s.GetGopherWisdom(ctx)
 	finalNotes = appendSystemNote(finalNotes, "Gopher Wisdom for you: %s", wisdom)
-	gopherWisdomCounter.Add(ctx, 1)
+	s.gopherWisdomCounter.Add(ctx, 1)
 
 	if listErr == nil {
 		if milestoneNote := milestoneMessage(listResult.Total + 1); milestoneNote != "" {
@@ -149,7 +185,7 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	}
 
 	status := domain.StatusReported
-	if rand.Float32() < 0.25 {
+	if rand.Float32() < s.celebrationChance {
 		status = domain.StatusCelebrated
 		finalNotes = appendSystemNote(finalNotes, "Your grievance was so well-articulated that we are upgrading it to a CELEBRATION! 🎉 Have a cookie (metaphorically or literally, you deserve it).")
 	}
@@ -171,12 +207,12 @@ func (s *incidentService) CreateIncident(ctx context.Context, req domain.Inciden
 		s.applyGoSupport(ctx, req, inc)
 	}
 
-	id, err := s.repo.Create(ctx, inc)
+	id, err := s.store.Create(ctx, inc)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.repo.GetByID(ctx, id)
+	return s.store.GetByID(ctx, id)
 }
 
 func containsTrigger(description string) bool {
@@ -202,7 +238,7 @@ func milestoneMessage(count int) string {
 	}
 }
 
-func (s *incidentService) applyGoSupport(ctx context.Context, req domain.IncidentCreate, inc *domain.Incident) {
+func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.IncidentCreate, inc *domain.Incident) {
 	notes := ""
 	if inc.Notes != nil {
 		notes = *inc.Notes
@@ -216,19 +252,15 @@ func (s *incidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 		wg            sync.WaitGroup
 	)
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		subjectSearch, subjectErr = s.pkgsite.Search(ctx, req.Subject)
-	}()
+	})
 
 	if req.EvidenceURI != nil {
 		pkgPath := *req.EvidenceURI
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			pkg, pkgErr = s.pkgsite.GetPackage(ctx, pkgPath)
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -253,27 +285,11 @@ func (s *incidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 			evWg        sync.WaitGroup
 		)
 
-		evWg.Add(5)
-		go func() {
-			defer evWg.Done()
-			imp, impErr = s.pkgsite.GetImportedBy(ctx, pkgPath)
-		}()
-		go func() {
-			defer evWg.Done()
-			vulns, vulnsErr = s.pkgsite.GetVulns(ctx, pkgPath)
-		}()
-		go func() {
-			defer evWg.Done()
-			versions, versionsErr = s.pkgsite.GetVersions(ctx, pkgPath)
-		}()
-		go func() {
-			defer evWg.Done()
-			symbols, symbolsErr = s.pkgsite.GetSymbols(ctx, pkgPath)
-		}()
-		go func() {
-			defer evWg.Done()
-			mod, modErr = s.pkgsite.GetModule(ctx, pkgPath)
-		}()
+		evWg.Go(func() { imp, impErr = s.pkgsite.GetImportedBy(ctx, pkgPath) })
+		evWg.Go(func() { vulns, vulnsErr = s.pkgsite.GetVulns(ctx, pkgPath) })
+		evWg.Go(func() { versions, versionsErr = s.pkgsite.GetVersions(ctx, pkgPath) })
+		evWg.Go(func() { symbols, symbolsErr = s.pkgsite.GetSymbols(ctx, pkgPath) })
+		evWg.Go(func() { mod, modErr = s.pkgsite.GetModule(ctx, pkgPath) })
 		evWg.Wait()
 
 		if impErr == nil && imp != nil && imp.Total > 500 {
@@ -333,24 +349,24 @@ func (s *incidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 	inc.Notes = &notes
 }
 
-func (s *incidentService) GetIncident(ctx context.Context, id uint64) (*domain.Incident, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.GetIncident")
+func (s *IncidentService) GetIncident(ctx context.Context, id uint64) (*domain.Incident, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.GetIncident")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
-	return s.repo.GetByID(ctx, id)
+	return s.store.GetByID(ctx, id)
 }
 
-func (s *incidentService) ListIncidents(ctx context.Context, params domain.ListParams) (domain.ListResult, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.ListIncidents")
+func (s *IncidentService) ListIncidents(ctx context.Context, params domain.ListParams) (domain.ListResult, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.ListIncidents")
 	defer span.End()
 	span.SetAttributes(attribute.String("reporter_id", params.ReporterID))
 
-	return s.repo.List(ctx, params)
+	return s.store.List(ctx, params)
 }
 
-func (s *incidentService) PatchIncident(ctx context.Context, id uint64, patch domain.IncidentPatch) (*domain.Incident, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.PatchIncident")
+func (s *IncidentService) PatchIncident(ctx context.Context, id uint64, patch domain.IncidentPatch) (*domain.Incident, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.PatchIncident")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
@@ -360,19 +376,17 @@ func (s *incidentService) PatchIncident(ctx context.Context, id uint64, patch do
 		wg            sync.WaitGroup
 	)
 	if s.pkgsite != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			healingSearch, healingErr = s.pkgsite.Search(ctx, "healing")
-		}()
+		})
 	}
 
-	if err := s.repo.Update(ctx, id, patch); err != nil {
+	if err := s.store.Update(ctx, id, patch); err != nil {
 		wg.Wait()
 		return nil, err
 	}
 
-	inc, err := s.repo.GetByID(ctx, id)
+	inc, err := s.store.GetByID(ctx, id)
 	if err != nil {
 		wg.Wait()
 		return nil, err
@@ -387,54 +401,44 @@ func (s *incidentService) PatchIncident(ctx context.Context, id uint64, patch do
 		}
 		finalNotes := appendSystemNote(currentNotes, "You just patched this grievance! Patching is a form of healing. As a reward, we found the '%s' package (Synopsis: %s). May your bugs be few and your joy be boundless!", bestMatch.PackagePath, bestMatch.Synopsis)
 		inc.Notes = &finalNotes
-		_ = s.repo.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
+		_ = s.store.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
 	}
 
 	return inc, nil
 }
 
-func (s *incidentService) ArchiveIncident(ctx context.Context, id uint64) error {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.ArchiveIncident")
+func (s *IncidentService) ArchiveIncident(ctx context.Context, id uint64) error {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.ArchiveIncident")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
-	if err := s.repo.Archive(ctx, id); err != nil {
+	if err := s.store.Archive(ctx, id); err != nil {
 		return err
 	}
-	gdprErasuresCounter.Add(ctx, 1)
+	s.gdprErasuresCounter.Add(ctx, 1)
 	return nil
 }
 
-func (s *incidentService) sampleBouquetItems(ctx context.Context) []domain.BouquetItem {
-	keywords := make([]string, len(bouquetKeywords))
-	copy(keywords, bouquetKeywords)
+func (s *IncidentService) sampleBouquetItems(ctx context.Context) []domain.BouquetItem {
+	keywords := slices.Clone(bouquetKeywords)
 	rand.Shuffle(len(keywords), func(i, j int) { keywords[i], keywords[j] = keywords[j], keywords[i] })
 
 	const targetCount = 3
-	batch := keywords
-	if len(batch) > targetCount {
-		batch = batch[:targetCount]
-	}
+	batch := keywords[:min(len(keywords), targetCount)]
 
 	results := make([]*domain.BouquetItem, len(batch))
 	var wg sync.WaitGroup
-	for idx, kw := range batch {
-		wg.Add(1)
-		go func(i int, keyword string) {
-			defer wg.Done()
+	for i, keyword := range batch {
+		wg.Go(func() {
 			search, err := s.pkgsite.Search(ctx, keyword)
 			if err == nil && len(search.Items) > 0 {
-				limit := len(search.Items)
-				if limit > 5 {
-					limit = 5
-				}
-				bestMatch := search.Items[rand.IntN(limit)]
+				bestMatch := search.Items[rand.IntN(min(len(search.Items), 5))]
 				results[i] = &domain.BouquetItem{
 					PackagePath: bestMatch.PackagePath,
 					Synopsis:    bestMatch.Synopsis,
 				}
 			}
-		}(idx, kw)
+		})
 	}
 	wg.Wait()
 
@@ -451,11 +455,7 @@ func (s *incidentService) sampleBouquetItems(ctx context.Context) []domain.Bouqu
 		}
 		search, err := s.pkgsite.Search(ctx, kw)
 		if err == nil && len(search.Items) > 0 {
-			limit := len(search.Items)
-			if limit > 5 {
-				limit = 5
-			}
-			bestMatch := search.Items[rand.IntN(limit)]
+			bestMatch := search.Items[rand.IntN(min(len(search.Items), 5))]
 			items = append(items, domain.BouquetItem{
 				PackagePath: bestMatch.PackagePath,
 				Synopsis:    bestMatch.Synopsis,
@@ -465,8 +465,8 @@ func (s *incidentService) sampleBouquetItems(ctx context.Context) []domain.Bouqu
 	return items
 }
 
-func (s *incidentService) GetWholesomeCompliment(ctx context.Context) (string, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.GetWholesomeCompliment")
+func (s *IncidentService) GetWholesomeCompliment(ctx context.Context) (string, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.GetWholesomeCompliment")
 	defer span.End()
 
 	if s.pkgsite == nil {
@@ -487,8 +487,8 @@ func (s *incidentService) GetWholesomeCompliment(ctx context.Context) (string, e
 	return b.String(), nil
 }
 
-func (s *incidentService) GetWholesomeBouquet(ctx context.Context) (*domain.WholesomeBouquet, error) {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.GetWholesomeBouquet")
+func (s *IncidentService) GetWholesomeBouquet(ctx context.Context) (*domain.WholesomeBouquet, error) {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.GetWholesomeBouquet")
 	defer span.End()
 
 	if s.pkgsite == nil {
@@ -509,12 +509,12 @@ func (s *incidentService) GetWholesomeBouquet(ctx context.Context) (*domain.Whol
 	}, nil
 }
 
-func (s *incidentService) VouchIncident(ctx context.Context, id uint64) error {
-	ctx, span := telemetry.Tracer.Start(ctx, "incidentService.VouchIncident")
+func (s *IncidentService) VouchIncident(ctx context.Context, id uint64) error {
+	ctx, span := telemetry.Tracer.Start(ctx, "IncidentService.VouchIncident")
 	defer span.End()
 	span.SetAttributes(attribute.Int64("incident_id", int64(id)))
 
-	inc, err := s.repo.GetByID(ctx, id)
+	inc, err := s.store.GetByID(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -525,25 +525,42 @@ func (s *incidentService) VouchIncident(ctx context.Context, id uint64) error {
 	}
 
 	finalNotes := appendSystemNote(currentNotes, "A fellow Gopher has vouched for this grievance! We believe you and we stand with you in this challenge. You are not alone.")
-	return s.repo.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
+	return s.store.Update(ctx, id, domain.IncidentPatch{Notes: &finalNotes})
 }
 
-func (s *incidentService) CheckHealth(ctx context.Context) map[string]string {
-	status := make(map[string]string)
+func (s *IncidentService) CheckHealth(ctx context.Context) map[string]string {
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 
-	if _, err := s.repo.List(ctx, domain.ListParams{Limit: 1}); err != nil {
-		status["database"] = "unhealthy: " + err.Error()
-	} else {
-		status["database"] = "healthy"
-	}
+	var (
+		dbStatus      string
+		pkgsiteStatus string
+		wg            sync.WaitGroup
+	)
+
+	wg.Go(func() {
+		if _, err := s.store.List(checkCtx, domain.ListParams{Limit: 1}); err != nil {
+			dbStatus = "unhealthy: " + err.Error()
+		} else {
+			dbStatus = "healthy"
+		}
+	})
 
 	if s.pkgsite != nil {
-		if err := s.pkgsite.CheckHealth(ctx); err != nil {
-			status["pkgsite"] = "unhealthy: " + err.Error()
-		} else {
-			status["pkgsite"] = "healthy"
-		}
+		wg.Go(func() {
+			if err := s.pkgsite.CheckHealth(checkCtx); err != nil {
+				pkgsiteStatus = "unhealthy: " + err.Error()
+			} else {
+				pkgsiteStatus = "healthy"
+			}
+		})
 	}
 
+	wg.Wait()
+
+	status := map[string]string{"database": dbStatus}
+	if s.pkgsite != nil {
+		status["pkgsite"] = pkgsiteStatus
+	}
 	return status
 }

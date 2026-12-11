@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,26 +19,33 @@ import (
 
 const requiredAcceptMediaType = "application/vnd.ledger-grievance.v1+json; charset=utf-8"
 
-var (
-	apiURL          string
-	nanosecondEpoch string
-	slaMode         bool
-	verboseEssence  bool
+// Client talks to the ledger-grievance HTTP API.
+type Client struct {
+	BaseURL         string
+	NanosecondEpoch string
+	SLAMode         bool
+	VerboseEssence  bool
+	HTTPClient      *http.Client
+}
 
-	httpClient = &http.Client{Timeout: 15 * time.Second}
-)
+func (c *Client) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return &http.Client{Timeout: 15 * time.Second}
+}
 
-func buildRequest(method, path string, payload any) (*http.Request, error) {
+func (c *Client) BuildRequest(ctx context.Context, method, path string, payload any) (*http.Request, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		bodyReader = bytes.NewBuffer(data)
+		bodyReader = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequest(method, apiURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -45,16 +55,39 @@ func buildRequest(method, path string, payload any) (*http.Request, error) {
 	if method == http.MethodPost || method == http.MethodPatch || method == http.MethodDelete {
 		req.Header.Set("Accept", requiredAcceptMediaType)
 	}
-	if nanosecondEpoch != "" {
-		req.Header.Set("X-Nanosecond-Epoch", nanosecondEpoch)
+	if c.NanosecondEpoch != "" {
+		req.Header.Set("X-Nanosecond-Epoch", c.NanosecondEpoch)
 	}
-	if slaMode {
+	if c.SLAMode {
 		req.Header.Set("X-SLA-Mode", "100-percent")
 	}
-	if verboseEssence {
+	if c.VerboseEssence {
 		req.Header.Set("X-Verbose-Essence", "true")
 	}
 	return req, nil
+}
+
+func (c *Client) Do(ctx context.Context, method, path string, payload any, stdout io.Writer) error {
+	req, err := c.BuildRequest(ctx, method, path, payload)
+	if err != nil {
+		return err
+	}
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, string(body))
+	if resp.StatusCode >= http.StatusBadRequest {
+		return fmt.Errorf("request %s %s failed with status %d", method, path, resp.StatusCode)
+	}
+	return nil
 }
 
 func buildListPath(reporter, status, category, query string, limit, offset int) string {
@@ -100,50 +133,29 @@ func buildPatchPayload(status, notes, category string, severity int) map[string]
 	return payload
 }
 
-func request(method, path string, payload any) {
-	req, err := buildRequest(method, path, payload)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Println(string(body))
-	if resp.StatusCode >= http.StatusBadRequest {
-		os.Exit(1)
-	}
-}
-
-func main() {
+func newRootCmd(client *Client, stdout, stderr io.Writer) *cobra.Command {
 	rootCmd := &cobra.Command{
-		Use:   "ledger",
-		Short: "Grievance Ledger CLI",
+		Use:           "ledger",
+		Short:         "Grievance Ledger CLI",
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
+	rootCmd.SetOut(stdout)
+	rootCmd.SetErr(stderr)
 
-	rootCmd.PersistentFlags().StringVar(&apiURL, "url", "http://localhost:8000", "API Base URL")
-	rootCmd.PersistentFlags().StringVar(&nanosecondEpoch, "nanosecond-epoch", "", "X-Nanosecond-Epoch header for PATCH/DELETE")
-	rootCmd.PersistentFlags().BoolVar(&slaMode, "sla-mode", false, "Send X-SLA-Mode: 100-percent")
-	rootCmd.PersistentFlags().BoolVar(&verboseEssence, "verbose-essence", false, "Send X-Verbose-Essence: true")
+	rootCmd.PersistentFlags().StringVar(&client.BaseURL, "url", "http://localhost:8000", "API Base URL")
+	rootCmd.PersistentFlags().StringVar(&client.NanosecondEpoch, "nanosecond-epoch", "", "X-Nanosecond-Epoch header for PATCH/DELETE")
+	rootCmd.PersistentFlags().BoolVar(&client.SLAMode, "sla-mode", false, "Send X-SLA-Mode: 100-percent")
+	rootCmd.PersistentFlags().BoolVar(&client.VerboseEssence, "verbose-essence", false, "Send X-Verbose-Essence: true")
 
 	var listReporter, listStatus, listCategory, listQuery string
 	var listLimit, listOffset int
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List incidents",
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			path := buildListPath(listReporter, listStatus, listCategory, listQuery, listLimit, listOffset)
-			request(http.MethodGet, path, nil)
+			return client.Do(cmd.Context(), http.MethodGet, path, nil, stdout)
 		},
 	}
 	listCmd.Flags().StringVar(&listReporter, "reporter", "", "Filter by reporter_id")
@@ -157,8 +169,8 @@ func main() {
 		Use:   "get <incident_id>",
 		Short: "Get an incident by ID",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/incidents/"+args[0], nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodGet, "/incidents/"+args[0], nil, stdout)
 		},
 	}
 
@@ -166,7 +178,7 @@ func main() {
 		Use:   "create <reporter_id> <subject> <description>",
 		Short: "Create a new incident",
 		Args:  cobra.ExactArgs(3),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			payload := map[string]any{
 				"reporter_id":                     args[0],
 				"subject":                         args[1],
@@ -175,7 +187,7 @@ func main() {
 				"promised_to_be_kind_to_yourself": true,
 				"requires_accommodation":          false,
 			}
-			request(http.MethodPost, "/incidents", payload)
+			return client.Do(cmd.Context(), http.MethodPost, "/incidents", payload, stdout)
 		},
 	}
 
@@ -185,9 +197,9 @@ func main() {
 		Use:   "patch <incident_id>",
 		Short: "Patch an existing incident",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			payload := buildPatchPayload(patchStatus, patchNotes, patchCategory, patchSeverity)
-			request(http.MethodPatch, "/incidents/"+args[0], payload)
+			return client.Do(cmd.Context(), http.MethodPatch, "/incidents/"+args[0], payload, stdout)
 		},
 	}
 	patchCmd.Flags().StringVar(&patchStatus, "status", "", "Updated status")
@@ -200,32 +212,32 @@ func main() {
 		Aliases: []string{"archive"},
 		Short:   "Archive (GDPR tombstone) an incident",
 		Args:    cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodDelete, "/incidents/"+args[0], nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodDelete, "/incidents/"+args[0], nil, stdout)
 		},
 	}
 
 	complimentCmd := &cobra.Command{
 		Use:   "compliment",
 		Short: "Get a wholesome compliment",
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/compliments", nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodGet, "/compliments", nil, stdout)
 		},
 	}
 
 	wisdomCmd := &cobra.Command{
 		Use:   "wisdom",
 		Short: "Get Gopher Wisdom",
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/wisdom", nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodGet, "/wisdom", nil, stdout)
 		},
 	}
 
 	bouquetCmd := &cobra.Command{
 		Use:   "bouquet",
 		Short: "Get a wholesome package bouquet",
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/bouquet", nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodGet, "/bouquet", nil, stdout)
 		},
 	}
 
@@ -233,23 +245,36 @@ func main() {
 		Use:   "vouch <incident_id>",
 		Short: "Vouch for an incident",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodPost, "/incidents/"+args[0]+"/vouch", nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodPost, "/incidents/"+args[0]+"/vouch", nil, stdout)
 		},
 	}
 
 	healthCmd := &cobra.Command{
 		Use:   "health",
 		Short: "Check system deep health",
-		Run: func(cmd *cobra.Command, args []string) {
-			request(http.MethodGet, "/health/deep", nil)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return client.Do(cmd.Context(), http.MethodGet, "/health/deep", nil, stdout)
 		},
 	}
 
 	rootCmd.AddCommand(listCmd, getCmd, createCmd, patchCmd, deleteCmd, complimentCmd, wisdomCmd, bouquetCmd, vouchCmd, healthCmd)
+	return rootCmd
+}
 
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, httpClient *http.Client) error {
+	client := &Client{HTTPClient: httpClient}
+	cmd := newRootCmd(client, stdout, stderr)
+	cmd.SetArgs(args)
+	return cmd.ExecuteContext(ctx)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }
