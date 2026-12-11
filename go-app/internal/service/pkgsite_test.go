@@ -141,11 +141,11 @@ func TestPkgsiteClient_SingleflightCoalescesConcurrentRequests(t *testing.T) {
 func TestPkgsiteCache_TTLExpiryWithSynctest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache := newPkgsiteCache(30*time.Second, 16)
-		cache.set("/package/fmt", []byte(`{"path":"fmt"}`))
+		cache.set("/package/fmt", domain.Package{Path: "fmt"})
 
 		got, ok := cache.get("/package/fmt")
 		require.True(t, ok)
-		assert.Equal(t, `{"path":"fmt"}`, string(got))
+		assert.Equal(t, domain.Package{Path: "fmt"}, got)
 
 		// Advance fake clock past TTL with zero wall-clock sleep.
 		time.Sleep(31 * time.Second)

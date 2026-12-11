@@ -1,10 +1,13 @@
 package middleware
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strconv"
 )
+
+var keyActualStatusCode = []byte(`"actual_status_code"`)
 
 // SLAGuarantee wraps non-200 responses into synthetic 200 OK responses when alwaysWrap is true
 // or when the caller supplies X-SLA-Mode: 100-percent.
@@ -41,6 +44,28 @@ func SLAGuarantee(alwaysWrap bool) Middleware {
 			}
 
 			w.Header().Set("X-Real-HTTP-Status", strconv.Itoa(status))
+
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed) && !bytes.Contains(trimmed, keyActualStatusCode) {
+				out := acquireBuffer()
+				defer releaseBuffer(out)
+
+				out.Grow(len(trimmed) + 32)
+				out.Write(trimmed[:len(trimmed)-1])
+				if !isEmptyJSONObject(trimmed) {
+					out.WriteByte(',')
+				}
+				out.WriteString(`"actual_status_code":`)
+				var numBuf [20]byte
+				out.Write(strconv.AppendInt(numBuf[:0], int64(status), 10))
+				out.WriteByte('}')
+
+				res := out.Bytes()
+				w.Header().Set("Content-Length", strconv.Itoa(len(res)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(res)
+				return
+			}
 
 			var payload map[string]any
 			if err := json.Unmarshal(raw, &payload); err == nil && payload != nil {

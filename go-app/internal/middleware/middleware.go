@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"encoding/json"
-	"hash/fnv"
 	"log/slog"
 	"net"
 	"net/http"
@@ -108,9 +107,54 @@ type rateLimiterShard struct {
 }
 
 func shardIndex(key string) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return h.Sum32() % numRateLimiterShards
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	var h uint32 = offset32
+	for i := range len(key) {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return h & (numRateLimiterShards - 1)
+}
+
+// containsFoldASCII reports whether s contains the lowercase ASCII substring substr,
+// performing an allocation-free ASCII case-insensitive scan.
+func containsFoldASCII(s, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := substr[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != substr[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 // CompassionateRateLimiter enforces a per-client IP token bucket with sharded

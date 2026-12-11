@@ -75,12 +75,48 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+type errorResponse struct {
+	Error     string `json:"error"`
+	Path      string `json:"path"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type listMeta struct {
+	Total  int `json:"total"`
+	Limit  int `json:"limit"`
+	Offset int `json:"offset"`
+	Count  int `json:"count"`
+}
+
+type listResponse struct {
+	Data []domain.Incident `json:"data"`
+	Meta listMeta          `json:"meta"`
+}
+
+type incidentStatusResponse struct {
+	ID     uint64 `json:"id"`
+	Status any    `json:"status"`
+}
+
+type complimentResponse struct {
+	Compliment string `json:"compliment"`
+}
+
+type wisdomResponse struct {
+	Wisdom string `json:"wisdom"`
+}
+
+type deepHealthResponse struct {
+	Status  map[string]string `json:"status"`
+	Overall bool              `json:"overall"`
+}
+
 func parseIDParam(w http.ResponseWriter, r *http.Request) (uint64, bool) {
 	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": "Invalid ID format",
-			"path":  r.URL.Path,
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			Error: "Invalid ID format",
+			Path:  r.URL.Path,
 		})
 		return 0, false
 	}
@@ -90,31 +126,28 @@ func parseIDParam(w http.ResponseWriter, r *http.Request) (uint64, bool) {
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error": "Incident not found",
-			"path":  r.URL.Path,
+		writeJSON(w, http.StatusNotFound, errorResponse{
+			Error: "Incident not found",
+			Path:  r.URL.Path,
 		})
 	case errors.Is(err, domain.ErrInvalidInput),
 		errors.Is(err, service.ErrAssumeGoodIntentions),
 		errors.Is(err, service.ErrMustBeKind):
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": err.Error(),
-			"path":  r.URL.Path,
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			Error: err.Error(),
+			Path:  r.URL.Path,
 		})
 	case errors.Is(err, service.ErrAccommodationLost):
-		writeJSON(w, http.StatusTeapot, map[string]any{
-			"error": err.Error(),
-			"path":  r.URL.Path,
+		writeJSON(w, http.StatusTeapot, errorResponse{
+			Error: err.Error(),
+			Path:  r.URL.Path,
 		})
 	default:
-		resp := map[string]any{
-			"error": "An unexpected error occurred in the system.",
-			"path":  r.URL.Path,
-		}
-		if reqID := telemetry.RequestIDFromContext(r.Context()); reqID != "" {
-			resp["request_id"] = reqID
-		}
-		writeJSON(w, http.StatusInternalServerError, resp)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{
+			Error:     "An unexpected error occurred in the system.",
+			Path:      r.URL.Path,
+			RequestID: telemetry.RequestIDFromContext(r.Context()),
+		})
 	}
 }
 
@@ -188,13 +221,13 @@ func (h *IncidentHandler) ListIncidents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"data": result.Data,
-		"meta": map[string]any{
-			"total":  result.Total,
-			"limit":  limit,
-			"offset": offset,
-			"count":  len(result.Data),
+	writeJSON(w, http.StatusOK, listResponse{
+		Data: result.Data,
+		Meta: listMeta{
+			Total:  result.Total,
+			Limit:  limit,
+			Offset: offset,
+			Count:  len(result.Data),
 		},
 	})
 }
@@ -253,9 +286,9 @@ func (h *IncidentHandler) ArchiveIncident(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":     id,
-		"status": domain.StatusArchived,
+	writeJSON(w, http.StatusOK, incidentStatusResponse{
+		ID:     id,
+		Status: domain.StatusArchived,
 	})
 }
 
@@ -265,7 +298,7 @@ func (h *IncidentHandler) GetCompliment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"compliment": compliment})
+	writeJSON(w, http.StatusOK, complimentResponse{Compliment: compliment})
 }
 
 func (h *IncidentHandler) GetWisdom(w http.ResponseWriter, r *http.Request) {
@@ -274,7 +307,7 @@ func (h *IncidentHandler) GetWisdom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"wisdom": wisdom})
+	writeJSON(w, http.StatusOK, wisdomResponse{Wisdom: wisdom})
 }
 
 func (h *IncidentHandler) GetBouquet(w http.ResponseWriter, r *http.Request) {
@@ -297,9 +330,9 @@ func (h *IncidentHandler) VouchIncident(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":     id,
-		"status": "vouched",
+	writeJSON(w, http.StatusOK, incidentStatusResponse{
+		ID:     id,
+		Status: "vouched",
 	})
 }
 
@@ -319,8 +352,8 @@ func (h *IncidentHandler) GetDeepHealth(w http.ResponseWriter, r *http.Request) 
 		code = http.StatusServiceUnavailable
 	}
 
-	writeJSON(w, code, map[string]any{
-		"status":  status,
-		"overall": isHealthy,
+	writeJSON(w, code, deepHealthResponse{
+		Status:  status,
+		Overall: isHealthy,
 	})
 }

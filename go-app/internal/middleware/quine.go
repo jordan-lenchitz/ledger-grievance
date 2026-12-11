@@ -29,6 +29,18 @@ var (
 		"the log output flows endlessly but who is reading",
 	}
 
+	preEncodedNarratives = sync.OnceValue(func() [][]byte {
+		out := make([][]byte, len(narratives))
+		for i, n := range narratives {
+			b, _ := json.Marshal(n)
+			buf := make([]byte, 0, len(`"narrative":`)+len(b))
+			buf = append(buf, `"narrative":`...)
+			buf = append(buf, b...)
+			out[i] = buf
+		}
+		return out
+	})
+
 	getSourceCode = sync.OnceValue(func() string {
 		return stripPunctuation(embeddedQuineSource)
 	})
@@ -50,6 +62,21 @@ var (
 		}
 		return out
 	})
+
+	preEncodedEssence = sync.OnceValue(func() []byte {
+		srcJSON, _ := json.Marshal(getSourceCode())
+		buildJSON, _ := json.Marshal(getBuildProvenance())
+		buf := make([]byte, 0, len(`"essence":,"build_info":`)+len(srcJSON)+len(buildJSON))
+		buf = append(buf, `"essence":`...)
+		buf = append(buf, srcJSON...)
+		buf = append(buf, `,"build_info":`...)
+		buf = append(buf, buildJSON...)
+		return buf
+	})
+
+	keyNarrative = []byte(`"narrative"`)
+	keyEssence   = []byte(`"essence"`)
+	keyBuildInfo = []byte(`"build_info"`)
 
 	quineBufferPool = sync.Pool{
 		New: func() any {
@@ -113,6 +140,11 @@ func stripPunctuation(s string) string {
 	return sb.String()
 }
 
+// isEmptyJSONObject reports whether trimmed (already validated as `{...}`) contains no members.
+func isEmptyJSONObject(trimmed []byte) bool {
+	return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+}
+
 // QuineNarrator injects a contemplative narrative (and optionally its own
 // punctuation-free embedded source code + Go build provenance) into JSON responses.
 func QuineNarrator() Middleware {
@@ -144,9 +176,55 @@ func QuineNarrator() Middleware {
 				return
 			}
 
+			trimmed := bytes.TrimSpace(bodyBytes)
+			if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
+				w.WriteHeader(status)
+				_, _ = w.Write(bodyBytes)
+				return
+			}
+
+			verbose := r.URL.Query().Get("verbose_essence") == "true" || strings.EqualFold(r.Header.Get("X-Verbose-Essence"), "true")
+
+			// Fast path: splice pre-encoded JSON fields directly before the closing '}'
+			// with zero map[string]any allocations when none of the target keys exist yet.
+			hasConflict := bytes.Contains(trimmed, keyNarrative) || (verbose && (bytes.Contains(trimmed, keyEssence) || bytes.Contains(trimmed, keyBuildInfo)))
+			if !hasConflict {
+				narrativeField := preEncodedNarratives()[rand.IntN(len(narratives))]
+				var essenceField []byte
+				if verbose {
+					essenceField = preEncodedEssence()
+				}
+
+				out := acquireBuffer()
+				defer releaseBuffer(out)
+
+				extra := len(narrativeField) + 2
+				if verbose {
+					extra += len(essenceField) + 1
+				}
+				out.Grow(len(trimmed) + extra)
+				out.Write(trimmed[:len(trimmed)-1])
+				if !isEmptyJSONObject(trimmed) {
+					out.WriteByte(',')
+				}
+				if verbose {
+					out.Write(essenceField)
+					out.WriteByte(',')
+				}
+				out.Write(narrativeField)
+				out.WriteByte('}')
+
+				res := out.Bytes()
+				w.Header().Set("Content-Length", strconv.Itoa(len(res)))
+				w.WriteHeader(status)
+				_, _ = w.Write(res)
+				return
+			}
+
+			// Slow path: overwrite pre-existing keys via map round-trip.
 			var jsonObj map[string]any
-			if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil && jsonObj != nil {
-				if r.URL.Query().Get("verbose_essence") == "true" || strings.EqualFold(r.Header.Get("X-Verbose-Essence"), "true") {
+			if err := json.Unmarshal(trimmed, &jsonObj); err == nil && jsonObj != nil {
+				if verbose {
 					jsonObj["essence"] = getSourceCode()
 					jsonObj["build_info"] = getBuildProvenance()
 				}

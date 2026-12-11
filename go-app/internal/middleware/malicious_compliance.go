@@ -50,8 +50,8 @@ func StrictAccept() Middleware {
 				return
 			}
 
-			accept := strings.ToLower(strings.TrimSpace(r.Header.Get("Accept")))
-			if !strings.Contains(accept, "application/vnd.ledger-grievance.v1+json") || !strings.Contains(accept, "charset=utf-8") {
+			accept := strings.TrimSpace(r.Header.Get("Accept"))
+			if !containsFoldASCII(accept, "application/vnd.ledger-grievance.v1+json") || !containsFoldASCII(accept, "charset=utf-8") {
 				w.Header().Set("Alternates", refusedAlternates)
 				writeJSON(w, http.StatusNotAcceptable, map[string]any{
 					"error":           "not acceptable: explicit Accept: application/vnd.ledger-grievance.v1+json; charset=utf-8 is required; wildcards and generic application/json are refused",
@@ -82,11 +82,13 @@ func ContentGatekeeper() Middleware {
 				return
 			}
 
-			body, err := io.ReadAll(io.LimitReader(r.Body, maxGatekeeperBodyBytes))
-			if err != nil {
+			buf := acquireBuffer()
+			defer releaseBuffer(buf)
+			if _, err := io.Copy(buf, io.LimitReader(r.Body, maxGatekeeperBodyBytes)); err != nil {
 				next.ServeHTTP(w, r)
 				return
 			}
+			body := buf.Bytes()
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			if len(body) == 0 {
 				next.ServeHTTP(w, r)
@@ -102,10 +104,8 @@ func ContentGatekeeper() Middleware {
 				return
 			}
 
-			subjectLower := strings.ToLower(payload.Subject)
-			descLower := strings.ToLower(payload.Description)
 			for _, kw := range teapotKeywords {
-				if strings.Contains(subjectLower, kw) || strings.Contains(descLower, kw) {
+				if containsFoldASCII(payload.Subject, kw) || containsFoldASCII(payload.Description, kw) {
 					writeJSON(w, http.StatusTeapot, map[string]any{
 						"error":   "RFC 2324 compliance: this server is a teapot and cannot brew coffee, espresso, or burnout grievances",
 						"keyword": kw,
@@ -116,7 +116,7 @@ func ContentGatekeeper() Middleware {
 			}
 
 			for _, kw := range legalKeywords {
-				if strings.Contains(subjectLower, kw) || strings.Contains(descLower, kw) {
+				if containsFoldASCII(payload.Subject, kw) || containsFoldASCII(payload.Description, kw) {
 					w.Header().Set("Link", `<https://example.com/nda>; rel="blocked-by"`)
 					writeJSON(w, http.StatusUnavailableForLegalReasons, map[string]any{
 						"error":   "RFC 9110 / 451 compliance: grievance references restricted legal, vendor, or named party terms",

@@ -106,14 +106,20 @@ func NewIncidentService(store IncidentStore, pkgsite PackageAdvisor, opts ...Inc
 	return s
 }
 
+func appendSystemNoteTo(b *strings.Builder, format string, args ...any) {
+	b.WriteString("\n\nSYSTEM AUTOMATED NOTE: ")
+	if len(args) == 0 {
+		b.WriteString(format)
+		return
+	}
+	fmt.Fprintf(b, format, args...)
+}
+
 func appendSystemNote(base, format string, args ...any) string {
-	const prefix = "\n\nSYSTEM AUTOMATED NOTE: "
-	msg := fmt.Sprintf(format, args...)
 	var b strings.Builder
-	b.Grow(len(base) + len(prefix) + len(msg))
+	b.Grow(len(base) + len(format) + 128)
 	b.WriteString(base)
-	b.WriteString(prefix)
-	b.WriteString(msg)
+	appendSystemNoteTo(&b, format, args...)
 	return b.String()
 }
 
@@ -132,9 +138,10 @@ func (s *IncidentService) CreateIncident(ctx context.Context, req domain.Inciden
 		return nil, ErrAccommodationLost
 	}
 
-	finalNotes := ""
+	var notesBuf strings.Builder
+	notesBuf.Grow(512)
 	if req.Notes != nil {
-		finalNotes = *req.Notes
+		notesBuf.WriteString(*req.Notes)
 	}
 
 	var (
@@ -159,21 +166,21 @@ func (s *IncidentService) CreateIncident(ctx context.Context, req domain.Inciden
 
 	if kindnessErr == nil && kindnessSearch != nil && len(kindnessSearch.Items) > 0 {
 		bestMatch := kindnessSearch.Items[0]
-		finalNotes = appendSystemNote(finalNotes, "Because you promised to be kind to yourself, we wanted you to know that the '%s' package exists (Synopsis: %s). Be like '%s' today.", bestMatch.PackagePath, bestMatch.Synopsis, bestMatch.PackagePath)
+		appendSystemNoteTo(&notesBuf, "Because you promised to be kind to yourself, we wanted you to know that the '%s' package exists (Synopsis: %s). Be like '%s' today.", bestMatch.PackagePath, bestMatch.Synopsis, bestMatch.PackagePath)
 	}
 
 	if containsTrigger(req.Description) {
-		finalNotes = appendSystemNote(finalNotes, "It is completely valid to feel the way you do! Your feelings are important. Please take a 15-minute break if you can. Your mental health is more important than any code.")
+		appendSystemNoteTo(&notesBuf, "It is completely valid to feel the way you do! Your feelings are important. Please take a 15-minute break if you can. Your mental health is more important than any code.")
 		s.wholesomeNotesCounter.Add(ctx, 1)
 	}
 
 	wisdom, _ := s.GetGopherWisdom(ctx)
-	finalNotes = appendSystemNote(finalNotes, "Gopher Wisdom for you: %s", wisdom)
+	appendSystemNoteTo(&notesBuf, "Gopher Wisdom for you: %s", wisdom)
 	s.gopherWisdomCounter.Add(ctx, 1)
 
 	if listErr == nil {
 		if milestoneNote := milestoneMessage(listResult.Total + 1); milestoneNote != "" {
-			finalNotes = appendSystemNote(finalNotes, "MILESTONE REACHED! %s", milestoneNote)
+			appendSystemNoteTo(&notesBuf, "MILESTONE REACHED! %s", milestoneNote)
 		}
 	}
 
@@ -187,9 +194,14 @@ func (s *IncidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	status := domain.StatusReported
 	if rand.Float32() < s.celebrationChance {
 		status = domain.StatusCelebrated
-		finalNotes = appendSystemNote(finalNotes, "Your grievance was so well-articulated that we are upgrading it to a CELEBRATION! 🎉 Have a cookie (metaphorically or literally, you deserve it).")
+		appendSystemNoteTo(&notesBuf, "Your grievance was so well-articulated that we are upgrading it to a CELEBRATION! 🎉 Have a cookie (metaphorically or literally, you deserve it).")
 	}
 
+	if s.pkgsite != nil {
+		s.applyGoSupport(ctx, req, &notesBuf)
+	}
+
+	finalNotes := notesBuf.String()
 	inc := &domain.Incident{
 		ReporterID:            req.ReporterID,
 		OccurredAt:            req.OccurredAt,
@@ -203,10 +215,6 @@ func (s *IncidentService) CreateIncident(ctx context.Context, req domain.Inciden
 		Status:                status,
 	}
 
-	if s.pkgsite != nil {
-		s.applyGoSupport(ctx, req, inc)
-	}
-
 	id, err := s.store.Create(ctx, inc)
 	if err != nil {
 		return nil, err
@@ -215,10 +223,45 @@ func (s *IncidentService) CreateIncident(ctx context.Context, req domain.Inciden
 	return s.store.GetByID(ctx, id)
 }
 
+func containsFoldASCII(s, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := substr[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != substr[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func containsTrigger(description string) bool {
-	lower := strings.ToLower(description)
 	for _, trigger := range validationTriggers {
-		if strings.Contains(lower, trigger) {
+		if containsFoldASCII(description, trigger) {
 			return true
 		}
 	}
@@ -238,12 +281,7 @@ func milestoneMessage(count int) string {
 	}
 }
 
-func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.IncidentCreate, inc *domain.Incident) {
-	notes := ""
-	if inc.Notes != nil {
-		notes = *inc.Notes
-	}
-
+func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.IncidentCreate, notes *strings.Builder) {
 	var (
 		subjectSearch *domain.PaginatedResponse[domain.SearchResult]
 		subjectErr    error
@@ -268,7 +306,7 @@ func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 	if req.EvidenceURI != nil && pkgErr == nil && pkg != nil {
 		pkgPath := *req.EvidenceURI
 		if pkg.IsStandardLibrary {
-			notes = appendSystemNote(notes, "You mentioned the Go Standard Library! You're building on a rock-solid foundation, just like your own potential! We are honored to review this.")
+			appendSystemNoteTo(notes, "You mentioned the Go Standard Library! You're building on a rock-solid foundation, just like your own potential! We are honored to review this.")
 		}
 
 		var (
@@ -293,29 +331,29 @@ func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 		evWg.Wait()
 
 		if impErr == nil && imp != nil && imp.Total > 500 {
-			notes = appendSystemNote(notes, "This package is imported by %d others. That means thousands of other developers are probably navigating the same challenges! You're part of a massive, supportive community!", imp.Total)
+			appendSystemNoteTo(notes, "This package is imported by %d others. That means thousands of other developers are probably navigating the same challenges! You're part of a massive, supportive community!", imp.Total)
 		}
 
 		if vulnsErr == nil && vulns != nil && vulns.Total > 0 {
-			notes = appendSystemNote(notes, "A vulnerability was found in a dependency (%d total). You are fearlessly navigating the wild west of open source! Stay safe out there, brave pioneer!", vulns.Total)
+			appendSystemNoteTo(notes, "A vulnerability was found in a dependency (%d total). You are fearlessly navigating the wild west of open source! Stay safe out there, brave pioneer!", vulns.Total)
 
 			if shieldSearch, err := s.pkgsite.Search(ctx, "security shield"); err == nil && len(shieldSearch.Items) > 0 {
 				shield := shieldSearch.Items[0]
-				notes = appendSystemNote(notes, "We've deployed a digital hug to protect you! We also found the '%s' package (Synopsis: %s). It sounds very secure, just like our belief in you!", shield.PackagePath, shield.Synopsis)
+				appendSystemNoteTo(notes, "We've deployed a digital hug to protect you! We also found the '%s' package (Synopsis: %s). It sounds very secure, just like our belief in you!", shield.PackagePath, shield.Synopsis)
 			}
 		}
 
 		if versionsErr == nil && versions != nil && len(versions.Items) > 0 {
 			latest := versions.Items[0]
 			if req.RequiresAccommodation {
-				notes = appendSystemNote(notes, "Accommodation request granted with a smile! We've noted that you're using version %s. We'll do our best to help you shine on this version and beyond.", latest.Version)
+				appendSystemNoteTo(notes, "Accommodation request granted with a smile! We've noted that you're using version %s. We'll do our best to help you shine on this version and beyond.", latest.Version)
 			}
 
 			yearsOld := time.Since(latest.CommitTime).Hours() / 24 / 365
 			if yearsOld > 2 {
-				notes = appendSystemNote(notes, "You are using a version from %s. This is 'Ancient Wisdom'! Thank you for preserving the sacred traditions of the Gophers. You are a true historian of code!", latest.CommitTime.Format("January 2006"))
+				appendSystemNoteTo(notes, "You are using a version from %s. This is 'Ancient Wisdom'! Thank you for preserving the sacred traditions of the Gophers. You are a true historian of code!", latest.CommitTime.Format("January 2006"))
 			} else {
-				notes = appendSystemNote(notes, "You're on the cutting edge! Your brilliance is shining so bright we need sunglasses to read your grievance! 😎")
+				appendSystemNoteTo(notes, "You're on the cutting edge! Your brilliance is shining so bright we need sunglasses to read your grievance! 😎")
 			}
 		}
 
@@ -324,7 +362,7 @@ func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 			descLower := strings.ToLower(req.Description)
 			for _, sym := range symbols.Symbols.Items {
 				if strings.Contains(descLower, strings.ToLower(sym.Name)) {
-					notes = appendSystemNote(notes, "You mentioned symbol '%s'. Its parent structure '%s' provides a great home for it, and we're so glad you're here too!", sym.Name, sym.Parent)
+					appendSystemNoteTo(notes, "You mentioned symbol '%s'. Its parent structure '%s' provides a great home for it, and we're so glad you're here too!", sym.Name, sym.Parent)
 					matched = true
 					break
 				}
@@ -332,21 +370,19 @@ func (s *IncidentService) applyGoSupport(ctx context.Context, req domain.Inciden
 
 			if !matched {
 				lucky := symbols.Symbols.Items[rand.IntN(len(symbols.Symbols.Items))]
-				notes = appendSystemNote(notes, "Since you didn't mention a specific symbol, we've assigned you '%s' as your Lucky Symbol of the Day! It's described as: %s. May it bring you many successful compilations!", lucky.Name, lucky.Synopsis)
+				appendSystemNoteTo(notes, "Since you didn't mention a specific symbol, we've assigned you '%s' as your Lucky Symbol of the Day! It's described as: %s. May it bring you many successful compilations!", lucky.Name, lucky.Synopsis)
 			}
 		}
 
 		if modErr == nil && mod != nil {
-			notes = appendSystemNote(notes, "Your evidence points to the module %s! A module is a collection of related packages, just like you are a beautiful collection of wonderful qualities!", mod.Path)
+			appendSystemNoteTo(notes, "Your evidence points to the module %s! A module is a collection of related packages, just like you are a beautiful collection of wonderful qualities!", mod.Path)
 		}
 	}
 
 	if subjectErr == nil && subjectSearch != nil && len(subjectSearch.Items) > 0 {
 		bestMatch := subjectSearch.Items[0]
-		notes = appendSystemNote(notes, "You thought you were searching for '%s', but what you really needed was '%s' (Synopsis: %s). Sometimes the universe knows what we need better than we do! Isn't it amazing how many cool things exist? Just like you!", req.Subject, bestMatch.PackagePath, bestMatch.Synopsis)
+		appendSystemNoteTo(notes, "You thought you were searching for '%s', but what you really needed was '%s' (Synopsis: %s). Sometimes the universe knows what we need better than we do! Isn't it amazing how many cool things exist? Just like you!", req.Subject, bestMatch.PackagePath, bestMatch.Synopsis)
 	}
-
-	inc.Notes = &notes
 }
 
 func (s *IncidentService) GetIncident(ctx context.Context, id uint64) (*domain.Incident, error) {

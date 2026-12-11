@@ -38,7 +38,7 @@ func (e *UpstreamStatusError) Error() string {
 }
 
 type cacheEntry struct {
-	data      []byte
+	value     any
 	expiresAt time.Time
 }
 
@@ -57,7 +57,7 @@ func newPkgsiteCache(ttl time.Duration, maxLen int) *pkgsiteCache {
 	}
 }
 
-func (c *pkgsiteCache) get(key string) ([]byte, bool) {
+func (c *pkgsiteCache) get(key string) (any, bool) {
 	now := time.Now()
 	c.mu.RLock()
 	entry, ok := c.entries[key]
@@ -65,10 +65,10 @@ func (c *pkgsiteCache) get(key string) ([]byte, bool) {
 	if !ok || now.After(entry.expiresAt) {
 		return nil, false
 	}
-	return entry.data, true
+	return entry.value, true
 }
 
-func (c *pkgsiteCache) set(key string, data []byte) {
+func (c *pkgsiteCache) set(key string, value any) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -85,10 +85,8 @@ func (c *pkgsiteCache) set(key string, data []byte) {
 			}
 		}
 	}
-	copied := make([]byte, len(data))
-	copy(copied, data)
 	c.entries[key] = cacheEntry{
-		data:      copied,
+		value:     value,
 		expiresAt: now.Add(c.ttl),
 	}
 }
@@ -184,10 +182,12 @@ func NewPkgsiteClient(opts ...PkgsiteOption) *PkgsiteClient {
 	return c
 }
 
-func (s *PkgsiteClient) get(ctx context.Context, endpoint string, result any) error {
+func getCached[T any](ctx context.Context, s *PkgsiteClient, endpoint string) (*T, error) {
 	if s.cache != nil {
 		if cached, ok := s.cache.get(endpoint); ok {
-			return json.Unmarshal(cached, result)
+			if val, ok := cached.(T); ok {
+				return &val, nil
+			}
 		}
 	}
 
@@ -225,65 +225,55 @@ func (s *PkgsiteClient) get(ctx context.Context, endpoint string, result any) er
 			if err != nil {
 				return nil, err
 			}
-			if s.cache != nil {
-				s.cache.set(endpoint, body)
+			var decoded T
+			if err := json.Unmarshal(body, &decoded); err != nil {
+				return nil, err
 			}
-			return body, nil
+			if s.cache != nil {
+				s.cache.set(endpoint, decoded)
+			}
+			return decoded, nil
 		})
 	})
 
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case res := <-ch:
 		if res.Err != nil {
-			return res.Err
+			return nil, res.Err
 		}
-		body, _ := res.Val.([]byte)
-		return json.Unmarshal(body, result)
+		val, _ := res.Val.(T)
+		return &val, nil
 	}
 }
 
 func (s *PkgsiteClient) GetPackage(ctx context.Context, path string) (*domain.Package, error) {
-	var pkg domain.Package
-	err := s.get(ctx, "/package/"+path, &pkg)
-	return &pkg, err
+	return getCached[domain.Package](ctx, s, "/package/"+path)
 }
 
 func (s *PkgsiteClient) GetModule(ctx context.Context, path string) (*domain.Module, error) {
-	var mod domain.Module
-	err := s.get(ctx, "/module/"+path, &mod)
-	return &mod, err
+	return getCached[domain.Module](ctx, s, "/module/"+path)
 }
 
 func (s *PkgsiteClient) GetVersions(ctx context.Context, path string) (*domain.PaginatedResponse[domain.ModuleVersion], error) {
-	var versions domain.PaginatedResponse[domain.ModuleVersion]
-	err := s.get(ctx, "/versions/"+path, &versions)
-	return &versions, err
+	return getCached[domain.PaginatedResponse[domain.ModuleVersion]](ctx, s, "/versions/"+path)
 }
 
 func (s *PkgsiteClient) GetSymbols(ctx context.Context, path string) (*domain.PackageSymbols, error) {
-	var symbols domain.PackageSymbols
-	err := s.get(ctx, "/symbols/"+path, &symbols)
-	return &symbols, err
+	return getCached[domain.PackageSymbols](ctx, s, "/symbols/"+path)
 }
 
 func (s *PkgsiteClient) GetImportedBy(ctx context.Context, path string) (*domain.PackageImportedBy, error) {
-	var importedBy domain.PackageImportedBy
-	err := s.get(ctx, "/imported-by/"+path, &importedBy)
-	return &importedBy, err
+	return getCached[domain.PackageImportedBy](ctx, s, "/imported-by/"+path)
 }
 
 func (s *PkgsiteClient) GetVulns(ctx context.Context, path string) (*domain.PaginatedResponse[domain.Vulnerability], error) {
-	var vulns domain.PaginatedResponse[domain.Vulnerability]
-	err := s.get(ctx, "/vulns/"+path, &vulns)
-	return &vulns, err
+	return getCached[domain.PaginatedResponse[domain.Vulnerability]](ctx, s, "/vulns/"+path)
 }
 
 func (s *PkgsiteClient) Search(ctx context.Context, query string) (*domain.PaginatedResponse[domain.SearchResult], error) {
-	var search domain.PaginatedResponse[domain.SearchResult]
-	err := s.get(ctx, "/search?q="+url.QueryEscape(query), &search)
-	return &search, err
+	return getCached[domain.PaginatedResponse[domain.SearchResult]](ctx, s, "/search?q="+url.QueryEscape(query))
 }
 
 func (s *PkgsiteClient) CheckHealth(ctx context.Context) error {
