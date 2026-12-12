@@ -176,6 +176,7 @@ func (r *MySQLIncidentRepository) Update(ctx context.Context, id uint64, patch d
 		return nil
 	}
 
+	//nolint:gosec // assignments contains only static column names; values are parameterized
 	query := fmt.Sprintf("UPDATE incidents SET %s WHERE id = ?", strings.Join(assignments, ", "))
 	args = append(args, id)
 

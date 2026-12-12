@@ -129,11 +129,12 @@ func stripPunctuation(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s))
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' || r == '\n' {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' || r == '\n':
 			sb.WriteRune(r)
-		} else if r >= 'A' && r <= 'Z' {
+		case r >= 'A' && r <= 'Z':
 			sb.WriteRune(r + ('a' - 'A'))
-		} else if r == '\t' {
+		case r == '\t':
 			sb.WriteRune(' ')
 		}
 	}

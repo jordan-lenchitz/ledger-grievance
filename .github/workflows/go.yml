@@ -5,110 +5,324 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    # Weekly deep security & fuzz check (Mondays 06:00 UTC)
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  GO_VERSION: '1.27.5'
+  COVERAGE_MIN: '72'
+  TRIVY_IMAGE: 'ghcr.io/aquasecurity/trivy:latest'
+  HADOLINT_IMAGE: 'ghcr.io/hadolint/hadolint:v2.12.0-alpine'
+  PROMETHEUS_IMAGE: 'prom/prometheus:v2.53.0'
+  ACTIONLINT_IMAGE: 'rhysd/actionlint:latest'
 
 jobs:
-  test:
+  hygiene:
+    name: Hygiene & Config Contracts
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-    - name: Set up Go
-      uses: actions/setup-go@v6
-      with:
-        go-version: '1.27.5'
-        cache-dependency-path: |
-          go-app/go.sum
-          cli/go.sum
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
 
-    - name: Build API
-      working-directory: go-app
-      run: go build ./cmd/server/...
+      - name: Verify Go modules
+        run: |
+          (cd go-app && go mod verify)
+          (cd cli && go mod verify)
 
-    - name: Test API (with race detector)
-      working-directory: go-app
-      run: go test -race -count=1 -v ./...
+      - name: Validate docker-compose.yml
+        run: docker compose config --quiet
 
-    - name: Benchmark smoke check (API)
-      working-directory: go-app
-      run: go test -bench=. -benchmem -benchtime=50ms -run=^$ ./...
+      - name: Validate JSON assets
+        run: |
+          python3 -m json.tool tofu/dashboards/wholesome.json > /dev/null
+          python3 -m json.tool go-app/docs/swagger.json > /dev/null
 
-    - name: Build CLI
-      working-directory: cli
-      run: go build ./...
+      - name: Validate monitoring/prometheus.yml
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "${{ github.workspace }}/monitoring:/etc/prometheus:ro" \
+            "${{ env.PROMETHEUS_IMAGE }}" check config /etc/prometheus/prometheus.yml
 
-    - name: Test CLI (with race detector)
-      working-directory: cli
-      run: go test -race -count=1 -v ./...
+      - name: Lint GitHub Actions workflows
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -w /repo \
+            "${{ env.ACTIONLINT_IMAGE }}" -color
 
   lint:
+    name: Lint (golangci-lint & hadolint)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-    - name: Set up Go
-      uses: actions/setup-go@v6
-      with:
-        go-version: '1.27.5'
-        cache-dependency-path: |
-          go-app/go.sum
-          cli/go.sum
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
 
-    - name: Run golangci-lint (go-app)
-      uses: golangci/golangci-lint-action@v7
-      with:
+      - name: Run golangci-lint (go-app)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+          working-directory: go-app
+          args: --config ../.golangci.yml
+
+      - name: Run golangci-lint (cli)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+          working-directory: cli
+          args: --config ../.golangci.yml
+
+      - name: Lint Dockerfile (hadolint)
+        run: docker run --rm -i "${{ env.HADOLINT_IMAGE }}" < go-app/Dockerfile
+
+  unit:
+    name: Build, Unit Tests & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
+
+      - name: Build all binaries
+        run: |
+          (cd go-app && go build -o /dev/null ./cmd/server && go build -o /dev/null ./cmd/migrate)
+          (cd cli && go build -o /dev/null .)
+
+      - name: Unit tests & coverage (go-app)
         working-directory: go-app
+        run: |
+          go test -short -race -count=1 -covermode=atomic -coverprofile=coverage.out ./internal/...
+          go test -short -race -count=1 ./cmd/...
+          TOTAL=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%", "", $3); print $3}')
+          echo "go-app/internal/... coverage: ${TOTAL}% (min ${COVERAGE_MIN}%)"
+          {
+            echo "### Unit Test Coverage (\`go-app/internal/...\`: **${TOTAL}%**)"
+            echo ""
+            echo "| Function | Coverage |"
+            echo "| :--- | ---: |"
+            go tool cover -func=coverage.out | tail -n 1 | awk '{printf "| **%s** | **%s** |\n", $1, $3}'
+          } >> "$GITHUB_STEP_SUMMARY"
+          awk -v cov="$TOTAL" -v min="$COVERAGE_MIN" 'BEGIN { if (cov + 0 < min + 0) exit 1 }'
 
-    - name: Run golangci-lint (cli)
-      uses: golangci/golangci-lint-action@v7
-      with:
+      - name: Unit tests (cli)
         working-directory: cli
+        run: go test -short -race -count=1 -cover -v ./...
 
-  security:
+  integration:
+    name: Integration & Migrations (MariaDB 11.4)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-    - name: Set up Go
-      uses: actions/setup-go@v6
-      with:
-        go-version: '1.27.5'
-        cache-dependency-path: |
-          go-app/go.sum
-          cli/go.sum
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
 
-    - name: Install govulncheck
-      run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Run Testcontainers integration & migration round-trip tests
+        working-directory: go-app
+        run: go test -race -count=1 -v -run 'TestMySQLIncidentRepository_Integration' ./internal/repository/...
 
-    - name: Run govulncheck (go-app)
-      working-directory: go-app
-      run: govulncheck ./...
+  fuzz:
+    name: Fuzz Testing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
 
-    - name: Run govulncheck (cli)
-      working-directory: cli
-      run: govulncheck ./...
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
+
+      - name: Fuzz HTTP query parser & malicious compliance middleware
+        working-directory: go-app
+        run: |
+          FUZZ_TIME="15s"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            FUZZ_TIME="1m"
+          fi
+          go test -fuzz='^FuzzListIncidentsQuery$' -fuzztime="$FUZZ_TIME" ./internal/handler
+          go test -fuzz='^FuzzMaliciousComplianceMiddleware$' -fuzztime="$FUZZ_TIME" ./internal/handler
+
+      - name: Upload fuzz failure corpus
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-corpus
+          path: go-app/internal/handler/testdata/fuzz
+          if-no-files-found: ignore
+
+  bench:
+    name: Benchmark Smoke Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
+
+      - name: Run benchmarks
+        working-directory: go-app
+        run: |
+          go test -bench=. -benchmem -benchtime=50ms -run='^$' ./... | tee bench.txt
+          {
+            echo "### Benchmark Smoke Results"
+            echo '```text'
+            grep -E '^Benchmark' bench.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   iac:
+    name: OpenTofu IaC Validation
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-    - name: Set up OpenTofu
-      uses: opentofu/setup-opentofu@v1
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.9.0
 
-    - name: Check formatting
-      run: tofu -chdir=tofu fmt -check -recursive
+      - name: Check formatting
+        run: tofu -chdir=tofu fmt -check -recursive
 
-    - name: Initialize OpenTofu
-      run: tofu -chdir=tofu init -backend=false
+      - name: Initialize OpenTofu
+        run: tofu -chdir=tofu init -backend=false -input=false
 
-    - name: Validate configuration
-      run: tofu -chdir=tofu validate
+      - name: Validate configuration
+        run: tofu -chdir=tofu validate
 
-    - name: Run Trivy IaC security scan
-      run: |
-        docker run --rm \
-          -v "${{ github.workspace }}:/workspace" \
-          aquasec/trivy:latest config \
-          --severity CRITICAL,HIGH \
-          --exit-code 0 \
-          /workspace/tofu
+  security:
+    name: Security (govulncheck & Trivy Triple Scan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck (go-app & cli)
+        run: |
+          (cd go-app && govulncheck ./...)
+          (cd cli && govulncheck ./...)
+
+      - name: Build production Docker image
+        run: docker build -t ledger-grievance-api:ci ./go-app
+
+      - name: Trivy filesystem scan (vulns, secrets, misconfig)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            "${{ env.TRIVY_IMAGE }}" fs \
+            --scanners vuln,secret,misconfig \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --ignorefile /workspace/.trivyignore \
+            /workspace
+
+      - name: Trivy IaC config scan (tofu/)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            "${{ env.TRIVY_IMAGE }}" config \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --ignorefile /workspace/.trivyignore \
+            /workspace/tofu
+
+      - name: Trivy container image scan
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "${{ github.workspace }}/.trivyignore:/root/.trivyignore:ro" \
+            "${{ env.TRIVY_IMAGE }}" image \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --ignore-unfixed \
+            --ignorefile /root/.trivyignore \
+            ledger-grievance-api:ci
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [ hygiene, lint, unit, integration, fuzz, bench, iac, security ]
+    steps:
+      - name: Evaluate CI results
+        env:
+          RES_HYGIENE: ${{ needs.hygiene.result }}
+          RES_LINT: ${{ needs.lint.result }}
+          RES_UNIT: ${{ needs.unit.result }}
+          RES_INTEGRATION: ${{ needs.integration.result }}
+          RES_FUZZ: ${{ needs.fuzz.result }}
+          RES_BENCH: ${{ needs.bench.result }}
+          RES_IAC: ${{ needs.iac.result }}
+          RES_SECURITY: ${{ needs.security.result }}
+        run: |
+          {
+            echo "## CI Gate Summary"
+            echo "| Job | Status |"
+            echo "| :--- | :--- |"
+            echo "| Hygiene & Contracts | $RES_HYGIENE |"
+            echo "| Lint | $RES_LINT |"
+            echo "| Unit & Coverage | $RES_UNIT |"
+            echo "| Integration & Migrations | $RES_INTEGRATION |"
+            echo "| Fuzz | $RES_FUZZ |"
+            echo "| Benchmarks | $RES_BENCH |"
+            echo "| OpenTofu IaC | $RES_IAC |"
+            echo "| Security (govulncheck + Trivy) | $RES_SECURITY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for s in "$RES_HYGIENE" "$RES_LINT" "$RES_UNIT" "$RES_INTEGRATION" "$RES_FUZZ" "$RES_BENCH" "$RES_IAC" "$RES_SECURITY"; do
+            if [ "$s" != "success" ]; then
+              echo "CI Gate failed: at least one required job did not succeed."
+              exit 1
+            fi
+          done

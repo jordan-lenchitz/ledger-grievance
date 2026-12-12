@@ -271,10 +271,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, httpClien
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, nil); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		stop()
 		os.Exit(1)
 	}
+	stop()
 }

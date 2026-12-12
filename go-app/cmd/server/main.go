@@ -41,12 +41,13 @@ func main() {
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	if err := run(ctx, cfg, logger); err != nil {
 		logger.ErrorContext(ctx, "server exited with error", "error", err)
+		stop()
 		os.Exit(1)
 	}
+	stop()
 }
 
 func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
@@ -58,7 +59,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := shutdownOTEL(shutdownCtx); err != nil {
-			logger.Error("failed to shutdown otel", "error", err)
+			logger.ErrorContext(shutdownCtx, "failed to shutdown otel", "error", err)
 		}
 	}()
 
@@ -87,7 +88,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("starting server", "port", cfg.Port)
+		logger.InfoContext(ctx, "starting server", "port", cfg.Port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -99,7 +100,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		logger.Info("shutting down server...")
+		logger.InfoContext(ctx, "shutting down server...")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -108,7 +109,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("server forced to shutdown: %w", err)
 	}
 
-	logger.Info("server exiting")
+	logger.InfoContext(shutdownCtx, "server exiting")
 	return <-errCh
 }
 

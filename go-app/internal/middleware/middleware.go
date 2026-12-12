@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +22,9 @@ type Middleware func(http.Handler) http.Handler
 
 // Chain composes middlewares so mws[0] is the outermost wrapper.
 func Chain(h http.Handler, mws ...Middleware) http.Handler {
-	for i := len(mws) - 1; i >= 0; i-- {
-		if mws[i] != nil {
-			h = mws[i](h)
+	for _, mw := range slices.Backward(mws) {
+		if mw != nil {
+			h = mw(h)
 		}
 	}
 	return h

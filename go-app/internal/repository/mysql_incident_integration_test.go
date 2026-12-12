@@ -2,7 +2,6 @@ package repository
 
 import (
 	"database/sql"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -60,9 +59,35 @@ func TestMySQLIncidentRepository_Integration(t *testing.T) {
 
 	m, err := migrate.NewWithInstance("iofs", source, "mysql", driver)
 	require.NoError(t, err)
-	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+
+	t.Run("Migrations Up Down Up Idempotency", func(t *testing.T) {
+		require.NoError(t, m.Up())
+
+		version, dirty, err := m.Version()
 		require.NoError(t, err)
-	}
+		assert.Equal(t, uint(3), version)
+		assert.False(t, dirty)
+
+		// Second Up should report ErrNoChange (idempotent).
+		assert.ErrorIs(t, m.Up(), migrate.ErrNoChange)
+
+		// Down should cleanly revert all migrations.
+		require.NoError(t, m.Down())
+
+		var tableCount int
+		err = db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'incidents'`,
+		).Scan(&tableCount)
+		require.NoError(t, err)
+		assert.Equal(t, 0, tableCount, "incidents table should be removed after Down()")
+
+		// Re-applying Up should cleanly restore latest schema.
+		require.NoError(t, m.Up())
+		version, dirty, err = m.Version()
+		require.NoError(t, err)
+		assert.Equal(t, uint(3), version)
+		assert.False(t, dirty)
+	})
 
 	repo := NewMySQLIncidentRepository(db)
 

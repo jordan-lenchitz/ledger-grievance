@@ -1,0 +1,62 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - modernize
+    - nilerr
+    - noctx
+    - revive
+    - sloglint
+    - sqlclosecheck
+    - unconvert
+    - unparam
+    - usetesting
+  settings:
+    govet:
+      enable:
+        - nilness
+    gosec:
+      excludes:
+        - G104 # covered by errcheck
+        - G115 # incident ID uint64 <-> int64 conversions for OTel/SQL
+        - G404 # math/rand/v2 intentionally used for non-crypto whimsical features
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+        - name: package-comments
+          disabled: true
+    sloglint:
+      no-mixed-args: true
+      kv-only: true
+      context: scope
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - gosec
+          - noctx
+          - unparam
+          - sloglint
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

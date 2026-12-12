@@ -10,7 +10,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o main ./cmd/s
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates && \
+# hadolint ignore=DL3018
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates && \
     adduser -D -u 10001 ledger
 
 WORKDIR /app
