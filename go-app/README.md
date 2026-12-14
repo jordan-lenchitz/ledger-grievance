@@ -7,7 +7,7 @@ a go microservice for recording grievances as they occur
 2. always context-aware structured logging via `log/slog`, `signal.NotifyContext` graceful shutdown, and `//go:embed` programmatic database migrations
 3. embedded openapi documentation served directly from `/swagger/` via `//go:embed` with zero framework bloat
 4. unit testing suite for core business logic using lightweight hand-written fakes and `testing/synctest` deterministic concurrency tests for reliability and maintainability
-5. `ci/cd` via github actions for automated build and test verification on every push to `remote origin main`
+5. `ci/cd` via github actions (and local parity via `make ci`) running linting, 90% coverage gate, testcontainers, fuzzing, benchmarks, containerized e2e + cli smoke, opentofu validation, and trivy sarif/sbom scans
 6. integrated with pkg go dev api to provide seven layers of institutional support including standard library blessings community support bravery acknowledgement wholesome redirection search delight and random grievance celebrations because you are amazing and valid and we love having you here as a developer in the go community 
 7. gopher wisdom engine providing wholesome tips based on go proverbs to inspire your development journey
 8. advanced bouquet generation returning structured package data to celebrate your unique contributions to the ecosystem

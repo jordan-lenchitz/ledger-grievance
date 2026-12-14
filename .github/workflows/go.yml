@@ -3,8 +3,42 @@ name: Go CI
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'go-app/**'
+      - '!go-app/**/*.md'
+      - 'cli/**'
+      - '!cli/**/*.md'
+      - 'db/**'
+      - 'monitoring/**'
+      - 'tofu/**'
+      - 'scripts/**'
+      - 'go.work'
+      - 'go.work.sum'
+      - 'docker-compose.yml'
+      - 'docker-compose.ci.yml'
+      - '.golangci.yml'
+      - '.trivyignore'
+      - 'Makefile'
+      - '.github/workflows/go.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'go-app/**'
+      - '!go-app/**/*.md'
+      - 'cli/**'
+      - '!cli/**/*.md'
+      - 'db/**'
+      - 'monitoring/**'
+      - 'tofu/**'
+      - 'scripts/**'
+      - 'go.work'
+      - 'go.work.sum'
+      - 'docker-compose.yml'
+      - 'docker-compose.ci.yml'
+      - '.golangci.yml'
+      - '.trivyignore'
+      - 'Makefile'
+      - '.github/workflows/go.yml'
   schedule:
     # Weekly deep security & fuzz check (Mondays 06:00 UTC)
     - cron: '0 6 * * 1'
