@@ -258,3 +258,22 @@ func TestQuineNarrator_UsesEmbeddedSource(t *testing.T) {
 	assert.Contains(t, src, "goembed quinego")
 	assert.Contains(t, src, "embeddedquinesource")
 }
+
+func TestQuineNarrator_LeadingWhitespaceVerbose(t *testing.T) {
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("  {\"ok\":true}  "))
+	}), QuineNarrator())
+
+	req := httptest.NewRequest(http.MethodGet, "/ws?verbose_essence=true", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, true, resp["ok"])
+	assert.Contains(t, resp, "narrative")
+	assert.Contains(t, resp, "essence")
+}

@@ -76,6 +76,16 @@ func TestIncidentCreate_Validate(t *testing.T) {
 			wantErr: "description",
 		},
 		{
+			name: "category too long",
+			req: IncidentCreate{
+				ReporterID:  "jordan",
+				Subject:     "slow builds",
+				Description: "details",
+				Category:    strings.Repeat("c", 129),
+			},
+			wantErr: "category",
+		},
+		{
 			name: "severity out of range",
 			req: IncidentCreate{
 				ReporterID:  "jordan",
@@ -95,6 +105,7 @@ func TestIncidentCreate_Validate(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
 			assert.True(t, errors.Is(err, ErrInvalidInput))
 			var valErr *ValidationError
 			require.ErrorAs(t, err, &valErr)

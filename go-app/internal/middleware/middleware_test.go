@@ -120,3 +120,61 @@ func TestRequestID_LoggerAndRecovery(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &errResp))
 	assert.Equal(t, "req-custom-123", errResp["request_id"])
 }
+
+func TestMiddlewareHelpers_ClientIPWriteJSONAndUnwrap(t *testing.T) {
+	t.Run("clientIP precedence", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.5, 10.0.0.1")
+		assert.Equal(t, "203.0.113.5", clientIP(req))
+
+		req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req2.Header.Set("X-Forwarded-For", "invalid-ip")
+		req2.Header.Set("X-Real-IP", "198.51.100.9")
+		assert.Equal(t, "198.51.100.9", clientIP(req2))
+
+		req3 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req3.RemoteAddr = "192.0.2.7:4444"
+		assert.Equal(t, "192.0.2.7", clientIP(req3))
+
+		req4 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req4.RemoteAddr = "raw-addr"
+		assert.Equal(t, "raw-addr", clientIP(req4))
+	})
+
+	t.Run("writeJSON marshal failure", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeJSON(w, http.StatusOK, map[string]any{"bad": make(chan int)})
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "failed to encode response")
+	})
+
+	t.Run("statusRecorder and bufferedResponseWriter Write and Unwrap", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		sr := &statusRecorder{ResponseWriter: base}
+		assert.Equal(t, base, sr.Unwrap())
+		_, err := sr.Write([]byte("hi"))
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, sr.status)
+
+		buf := acquireBuffer()
+		defer releaseBuffer(buf)
+		bw := &bufferedResponseWriter{ResponseWriter: base, body: buf}
+		assert.Equal(t, base, bw.Unwrap())
+		_, err = bw.Write([]byte("hello"))
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, bw.statusCode)
+	})
+
+	t.Run("Logger includes query string", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}), Logger(logger))
+
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/items?page=2", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, logBuf.String(), "/items?page=2")
+	})
+}

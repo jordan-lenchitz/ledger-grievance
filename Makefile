@@ -1,5 +1,5 @@
 .PHONY: up down build-cli test lint bench security-scan profile generate \
-	ci ci-pull ci-hygiene ci-lint ci-unit ci-integration ci-fuzz ci-bench ci-docker ci-iac ci-security \
+	ci ci-pull ci-hygiene ci-lint ci-unit ci-integration ci-fuzz ci-bench ci-docker ci-e2e ci-iac ci-security \
 	iac-init iac-fmt iac-validate iac-plan iac-apply \
 	tofu-init tofu-fmt tofu-validate tofu-plan tofu-apply \
 	terraform-init terraform-fmt terraform-validate terraform-plan terraform-apply help
@@ -22,6 +22,7 @@ help:
 	@echo "  ci-fuzz        run go fuzz targets (override FUZZ_TIME=10s)"
 	@echo "  ci-bench       run benchmark smoke checks"
 	@echo "  ci-docker      build production go-app docker image"
+	@echo "  ci-e2e         run containerized full-stack e2e smoke test + ledger-cli"
 	@echo "  ci-iac         run opentofu fmt -check, init, and validate"
 	@echo "  ci-security    run govulncheck + trivy (fs, config, image)"
 	@echo ""
@@ -67,6 +68,9 @@ ci-bench:
 
 ci-docker:
 	@./scripts/ci.sh docker
+
+ci-e2e:
+	@./scripts/ci.sh e2e
 
 ci-iac:
 	@./scripts/ci.sh iac

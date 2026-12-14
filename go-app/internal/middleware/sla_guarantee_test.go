@@ -115,3 +115,36 @@ func TestSLAGuarantee_WithQuineNarrator(t *testing.T) {
 	assert.Contains(t, body, "narrative")
 	assert.Contains(t, body, "essence")
 }
+
+func TestSLAGuarantee_LeadingWhitespaceAndExistingKey(t *testing.T) {
+	t.Run("leading whitespace JSON object uses secondary splice buffer", func(t *testing.T) {
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("  {\"error\":\"bad\"}  "))
+		}), SLAGuarantee(true))
+
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "400", w.Header().Get("X-Real-HTTP-Status"))
+
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Equal(t, float64(400), body["actual_status_code"])
+	})
+
+	t.Run("pre-existing actual_status_code falls back to map overwrite", func(t *testing.T) {
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusTeapot, map[string]any{"actual_status_code": 200, "msg": "override"})
+		}), SLAGuarantee(true))
+
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/dup", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Equal(t, float64(418), body["actual_status_code"])
+	})
+}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -552,4 +553,190 @@ func TestCreateIncident_Milestones(t *testing.T) {
 			assert.Contains(t, *created.Notes, tt.expectedNote)
 		})
 	}
+}
+
+func TestGetIncident_AndErrorPaths(t *testing.T) {
+	t.Run("GetIncident delegates to store", func(t *testing.T) {
+		store := &fakeIncidentStore{
+			getByIDFn: func(_ context.Context, id uint64) (*domain.Incident, error) {
+				return &domain.Incident{ID: id, Subject: "found"}, nil
+			},
+		}
+		svc := NewIncidentService(store, nil)
+		inc, err := svc.GetIncident(t.Context(), 12)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(12), inc.ID)
+		assert.Equal(t, "found", inc.Subject)
+	})
+
+	t.Run("CreateIncident propagates store error", func(t *testing.T) {
+		store := &fakeIncidentStore{
+			createFn: func(_ context.Context, _ *domain.Incident) (uint64, error) {
+				return 0, assert.AnError
+			},
+		}
+		notes := "initial note"
+		svc := NewIncidentService(store, nil, WithCelebrationChance(0))
+		_, err := svc.CreateIncident(t.Context(), domain.IncidentCreate{
+			ReporterID:                 "jordan",
+			Subject:                    "sub",
+			Description:                "desc",
+			Notes:                      &notes,
+			AssumedGoodIntentions:      true,
+			PromisedToBeKindToYourself: true,
+		})
+		assert.ErrorIs(t, err, assert.AnError)
+	})
+
+	t.Run("PatchIncident store errors and existing notes", func(t *testing.T) {
+		svcUpdateErr := NewIncidentService(&fakeIncidentStore{
+			updateFn: func(_ context.Context, _ uint64, _ domain.IncidentPatch) error {
+				return assert.AnError
+			},
+		}, nil)
+		_, err := svcUpdateErr.PatchIncident(t.Context(), 1, domain.IncidentPatch{})
+		assert.ErrorIs(t, err, assert.AnError)
+
+		svcGetErr := NewIncidentService(&fakeIncidentStore{
+			getByIDFn: func(_ context.Context, _ uint64) (*domain.Incident, error) {
+				return nil, domain.ErrNotFound
+			},
+		}, nil)
+		_, err = svcGetErr.PatchIncident(t.Context(), 1, domain.IncidentPatch{})
+		assert.ErrorIs(t, err, domain.ErrNotFound)
+
+		existingNotes := "prior notes"
+		svcExisting := NewIncidentService(&fakeIncidentStore{
+			getByIDFn: func(_ context.Context, id uint64) (*domain.Incident, error) {
+				return &domain.Incident{ID: id, Notes: &existingNotes}, nil
+			},
+		}, &fakePackageAdvisor{
+			searchFn: func(_ context.Context, _ string) (*domain.PaginatedResponse[domain.SearchResult], error) {
+				return &domain.PaginatedResponse[domain.SearchResult]{
+					Items: []domain.SearchResult{{PackagePath: "heal/pkg", Synopsis: "heals"}},
+				}, nil
+			},
+		})
+		inc, err := svcExisting.PatchIncident(t.Context(), 1, domain.IncidentPatch{})
+		require.NoError(t, err)
+		require.NotNil(t, inc.Notes)
+		assert.Contains(t, *inc.Notes, "prior notes")
+		assert.Contains(t, *inc.Notes, "heal/pkg")
+	})
+
+	t.Run("ArchiveIncident propagates store error", func(t *testing.T) {
+		svc := NewIncidentService(&fakeIncidentStore{
+			archiveFn: func(_ context.Context, _ uint64) error { return domain.ErrNotFound },
+		}, nil)
+		assert.ErrorIs(t, svc.ArchiveIncident(t.Context(), 9), domain.ErrNotFound)
+	})
+
+	t.Run("VouchIncident propagates store error", func(t *testing.T) {
+		svc := NewIncidentService(&fakeIncidentStore{
+			getByIDFn: func(_ context.Context, _ uint64) (*domain.Incident, error) { return nil, domain.ErrNotFound },
+		}, nil)
+		assert.ErrorIs(t, svc.VouchIncident(t.Context(), 9), domain.ErrNotFound)
+	})
+}
+
+func TestCreateIncident_GoSupport_SymbolMatchAndAccommodation(t *testing.T) {
+	var created *domain.Incident
+	store := &fakeIncidentStore{
+		createFn: func(_ context.Context, inc *domain.Incident) (uint64, error) {
+			created = inc
+			return 1, nil
+		},
+	}
+	pkgsite := &fakePackageAdvisor{
+		getPackageFn: func(_ context.Context, _ string) (*domain.Package, error) {
+			return &domain.Package{Path: "fmt"}, nil
+		},
+		getVersionsFn: func(_ context.Context, _ string) (*domain.PaginatedResponse[domain.ModuleVersion], error) {
+			return &domain.PaginatedResponse[domain.ModuleVersion]{
+				Items: []domain.ModuleVersion{{Version: "v1.2.3", CommitTime: time.Now()}},
+			}, nil
+		},
+		getSymbolsFn: func(_ context.Context, _ string) (*domain.PackageSymbols, error) {
+			res := &domain.PackageSymbols{}
+			res.Symbols.Items = []domain.Symbol{{Name: "MySymbol", Parent: "MyType"}}
+			return res, nil
+		},
+	}
+	svc := NewIncidentService(store, pkgsite, WithCelebrationChance(0))
+	ev := "fmt"
+	_, err := svc.CreateIncident(t.Context(), domain.IncidentCreate{
+		ReporterID:                 "jordan",
+		Subject:                    "help",
+		Description:                "calling MYSYMBOL fails",
+		EvidenceURI:                &ev,
+		RequiresAccommodation:      true,
+		AssumedGoodIntentions:      true,
+		PromisedToBeKindToYourself: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created.Notes)
+	assert.Contains(t, *created.Notes, "Accommodation request granted")
+	assert.Contains(t, *created.Notes, "You mentioned symbol 'MySymbol'")
+}
+
+func TestContainsFoldHelpers(t *testing.T) {
+	assert.True(t, containsFoldASCII("anything", ""))
+	assert.False(t, containsFoldASCII("hi", "longer"))
+	assert.True(t, containsFoldASCII("Severe BURNOUT here", "burnout"))
+	assert.False(t, containsFoldASCII("calm day", "burnout"))
+
+	assert.True(t, containsFoldASCIIGeneral("anything", ""))
+	assert.False(t, containsFoldASCIIGeneral("hi", "longer"))
+	assert.True(t, containsFoldASCIIGeneral("using myFunc now", "MYFUNC"))
+	assert.False(t, containsFoldASCIIGeneral("using myFunc now", "OTHER"))
+	assert.Empty(t, milestoneMessage(2))
+}
+
+func TestWholesomeComplimentAndBouquet_Fallbacks(t *testing.T) {
+	t.Run("nil pkgsite fallback", func(t *testing.T) {
+		svc := NewIncidentService(&fakeIncidentStore{}, nil)
+		comp, err := svc.GetWholesomeCompliment(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, comp, "amazing and valid")
+
+		bouquet, err := svc.GetWholesomeBouquet(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, bouquet.Message, "amazing and valid")
+		assert.Empty(t, bouquet.Items)
+	})
+
+	t.Run("empty pkgsite results fallback", func(t *testing.T) {
+		pkgsite := &fakePackageAdvisor{
+			searchFn: func(_ context.Context, _ string) (*domain.PaginatedResponse[domain.SearchResult], error) {
+				return &domain.PaginatedResponse[domain.SearchResult]{}, nil
+			},
+		}
+		svc := NewIncidentService(&fakeIncidentStore{}, pkgsite)
+
+		comp, err := svc.GetWholesomeCompliment(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, comp, "perfectly compiled Go binary")
+
+		bouquet, err := svc.GetWholesomeBouquet(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, bouquet.Message, "perfectly compiled Go binary")
+	})
+
+	t.Run("sequential backfill when initial batch has misses", func(t *testing.T) {
+		var calls atomic.Int32
+		pkgsite := &fakePackageAdvisor{
+			searchFn: func(_ context.Context, _ string) (*domain.PaginatedResponse[domain.SearchResult], error) {
+				if calls.Add(1) <= 3 {
+					return &domain.PaginatedResponse[domain.SearchResult]{}, nil
+				}
+				return &domain.PaginatedResponse[domain.SearchResult]{
+					Items: []domain.SearchResult{{PackagePath: "example.com/backfill", Synopsis: "warm"}},
+				}, nil
+			},
+		}
+		svc := NewIncidentService(&fakeIncidentStore{}, pkgsite)
+		bouquet, err := svc.GetWholesomeBouquet(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, bouquet.Items, 3)
+	})
 }

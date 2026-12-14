@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -152,4 +153,126 @@ func TestPkgsiteCache_TTLExpiryWithSynctest(t *testing.T) {
 		_, ok = cache.get("/package/fmt")
 		assert.False(t, ok, "entry must expire once fake clock passes TTL")
 	})
+}
+
+func TestPkgsiteCache_Eviction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newPkgsiteCache(10*time.Second, 2)
+		cache.set("k1", "v1")
+		cache.set("k2", "v2")
+		// Inserting a 3rd entry while none are expired evicts one entry to stay bounded.
+		cache.set("k3", "v3")
+		assert.LessOrEqual(t, len(cache.entries), 2)
+
+		// Advance past TTL and insert again to exercise expired-entry sweep.
+		time.Sleep(11 * time.Second)
+		cache.set("k4", "v4")
+		v, ok := cache.get("k4")
+		require.True(t, ok)
+		assert.Equal(t, "v4", v)
+	})
+}
+
+func TestPkgsiteClient_EndpointsOptionsAndErrors(t *testing.T) {
+	var headHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/package/fmt":
+			headHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/module/std":
+			_ = json.NewEncoder(w).Encode(domain.Module{Path: "std"})
+		case r.URL.Path == "/versions/std":
+			_ = json.NewEncoder(w).Encode(domain.PaginatedResponse[domain.ModuleVersion]{
+				Items: []domain.ModuleVersion{{Version: "v1.0.0"}},
+				Total: 1,
+			})
+		case r.URL.Path == "/symbols/fmt":
+			var sym domain.PackageSymbols
+			sym.Symbols.Items = []domain.Symbol{{Name: "Println"}}
+			_ = json.NewEncoder(w).Encode(sym)
+		case r.URL.Path == "/imported-by/fmt":
+			_ = json.NewEncoder(w).Encode(domain.PackageImportedBy{Total: 999})
+		case r.URL.Path == "/vulns/fmt":
+			_ = json.NewEncoder(w).Encode(domain.PaginatedResponse[domain.Vulnerability]{Total: 0})
+		case r.URL.Path == "/package/badjson":
+			_, _ = w.Write([]byte("{not-json"))
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer server.Close()
+
+	client := NewPkgsiteClient(
+		WithBaseURL(server.URL),
+		WithHTTPClient(server.Client()),
+		WithCacheTTL(time.Minute),
+		WithHealthTTL(time.Minute),
+	)
+
+	mod, err := client.GetModule(t.Context(), "std")
+	require.NoError(t, err)
+	assert.Equal(t, "std", mod.Path)
+
+	// Second call hits cache.
+	mod2, err := client.GetModule(t.Context(), "std")
+	require.NoError(t, err)
+	assert.Equal(t, "std", mod2.Path)
+
+	vers, err := client.GetVersions(t.Context(), "std")
+	require.NoError(t, err)
+	assert.Equal(t, 1, vers.Total)
+
+	syms, err := client.GetSymbols(t.Context(), "fmt")
+	require.NoError(t, err)
+	assert.Len(t, syms.Symbols.Items, 1)
+
+	imp, err := client.GetImportedBy(t.Context(), "fmt")
+	require.NoError(t, err)
+	assert.Equal(t, 999, imp.Total)
+
+	vulns, err := client.GetVulns(t.Context(), "fmt")
+	require.NoError(t, err)
+	assert.Equal(t, 0, vulns.Total)
+
+	// Invalid JSON decode error.
+	_, err = client.GetPackage(t.Context(), "badjson")
+	require.Error(t, err)
+
+	// UpstreamStatusError.Error() formatting.
+	_, err = client.GetPackage(t.Context(), "gateway-err")
+	var upErr *UpstreamStatusError
+	require.ErrorAs(t, err, &upErr)
+	assert.Contains(t, upErr.Error(), "status 502")
+
+	// CheckHealth caches result across calls.
+	require.NoError(t, client.CheckHealth(t.Context()))
+	require.NoError(t, client.CheckHealth(t.Context()))
+	assert.Equal(t, int32(1), headHits.Load())
+}
+
+func TestPkgsiteClient_CheckHealth_UnhealthyAndCanceled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := NewPkgsiteClient(WithBaseURL(server.URL), WithHealthTTL(time.Millisecond))
+	err := client.CheckHealth(t.Context())
+	var upErr *UpstreamStatusError
+	require.ErrorAs(t, err, &upErr)
+	assert.Equal(t, http.StatusServiceUnavailable, upErr.StatusCode)
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer blocked.Close()
+
+	blockedClient := NewPkgsiteClient(WithBaseURL(blocked.URL), WithHTTPClient(&http.Client{Timeout: 50 * time.Millisecond}))
+	_, err = blockedClient.GetPackage(canceledCtx, "slow")
+	assert.ErrorIs(t, err, context.Canceled)
+	err = blockedClient.CheckHealth(canceledCtx)
+	assert.ErrorIs(t, err, context.Canceled)
 }

@@ -1,0 +1,33 @@
+services:
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: rootpass
+      MARIADB_DATABASE: grievance_ledger
+      MARIADB_USER: ledger
+      MARIADB_PASSWORD: ledgerpass
+    ports:
+      - "127.0.0.1:13306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  api:
+    image: ${CI_IMAGE_TAG:-ledger-grievance-api:ci}
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      DB_NAME: grievance_ledger
+      DB_USER: ledger
+      DB_PASSWORD: ledgerpass
+      PORT: "8000"
+      STRICT_COMPLIANCE: "true"
+      RATE_LIMIT_RPS: "100"
+      RATE_LIMIT_BURST: "200"
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      mariadb:
+        condition: service_healthy

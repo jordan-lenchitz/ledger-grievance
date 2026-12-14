@@ -14,8 +14,8 @@ PROMETHEUS_IMAGE="${PROMETHEUS_IMAGE:-prom/prometheus:v2.53.0}"
 ACTIONLINT_IMAGE="${ACTIONLINT_IMAGE:-rhysd/actionlint:latest}"
 MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11.4}"
 
-# Unit coverage floor for go-app/internal/... (override via COVERAGE_MIN=85).
-COVERAGE_MIN="${COVERAGE_MIN:-72}"
+# Unit coverage floor for go-app/internal/... (override via COVERAGE_MIN=90).
+COVERAGE_MIN="${COVERAGE_MIN:-90}"
 FUZZ_TIME="${FUZZ_TIME:-10s}"
 TRIVY_SEVERITY="${TRIVY_SEVERITY:-HIGH,CRITICAL}"
 CI_IMAGE_TAG="${CI_IMAGE_TAG:-ledger-grievance-api:ci}"
@@ -61,8 +61,9 @@ cmd_hygiene() {
   (cd "$ROOT_DIR/go-app" && go mod verify)
   (cd "$ROOT_DIR/cli" && go mod verify)
 
-  echo "--- Checking docker-compose.yml ---"
+  echo "--- Checking docker-compose files ---"
   docker compose -f "$ROOT_DIR/docker-compose.yml" config --quiet
+  docker compose -f "$ROOT_DIR/docker-compose.ci.yml" config --quiet
 
   echo "--- Checking JSON assets (Grafana dashboard & OpenAPI spec) ---"
   for jf in "$ROOT_DIR/tofu/dashboards/wholesome.json" "$ROOT_DIR/go-app/docs/swagger.json"; do
@@ -163,6 +164,13 @@ cmd_docker() {
   pass "Docker image built: ${CI_IMAGE_TAG}"
 }
 
+cmd_e2e() {
+  require_docker
+  log "Running containerized full-stack E2E smoke test + ledger-cli"
+  CI_IMAGE_TAG="$CI_IMAGE_TAG" "$ROOT_DIR/scripts/e2e.sh"
+  pass "Containerized E2E smoke test passed"
+}
+
 cmd_security() {
   require_docker
   log "Running govulncheck + Trivy triple scan (fs, config, image)"
@@ -224,7 +232,19 @@ cmd_security() {
     --ignorefile /root/.trivyignore \
     "$CI_IMAGE_TAG"
 
-  pass "Security scans (govulncheck + Trivy fs/config/image) passed"
+  echo "--- Generating CycloneDX SBOM (${CI_IMAGE_TAG}) ---"
+  docker run --rm \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v /tmp:/out \
+    -v "$TRIVY_CACHE_DIR:/root/.cache/" \
+    "$TRIVY_IMAGE" image \
+    --format cyclonedx \
+    --output /out/ledger-grievance-sbom.cdx.json \
+    "$CI_IMAGE_TAG"
+  python3 -m json.tool /tmp/ledger-grievance-sbom.cdx.json >/dev/null
+  echo "Generated valid CycloneDX SBOM: /tmp/ledger-grievance-sbom.cdx.json"
+
+  pass "Security scans (govulncheck + Trivy fs/config/image + CycloneDX SBOM) passed"
 }
 
 cmd_iac() {
@@ -249,7 +269,7 @@ cmd_iac() {
 }
 
 cmd_all() {
-  local stages=(hygiene lint unit integration fuzz bench docker iac security)
+  local stages=(hygiene lint unit integration fuzz bench docker e2e iac security)
   local results=()
   local failed=0
 
@@ -287,9 +307,10 @@ Commands:
   fuzz         Run Go fuzz targets (${FUZZ_TIME} each)
   bench        Run benchmark smoke suite
   docker       Build production API Docker image (${CI_IMAGE_TAG})
+  e2e          Run containerized full-stack E2E smoke test + compiled ledger-cli
   iac          Run OpenTofu fmt -check, init -backend=false, and validate
-  security     Run govulncheck + Trivy (fs, config, image)
-  all          Run the full Tier 1 CI pipeline locally
+  security     Run govulncheck + Trivy (fs, config, image) + CycloneDX SBOM
+  all          Run the full Tier 2 CI pipeline locally
 EOF
 }
 
@@ -302,6 +323,7 @@ case "${1:-all}" in
   fuzz)        cmd_fuzz ;;
   bench)       cmd_bench ;;
   docker)      cmd_docker ;;
+  e2e)         cmd_e2e ;;
   iac)         cmd_iac ;;
   security)    cmd_security ;;
   all)         cmd_all ;;

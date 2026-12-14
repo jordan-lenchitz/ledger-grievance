@@ -286,3 +286,264 @@ func TestListIncidents_ClampsNegativeOffset(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, domain.ListParams{Limit: 10, Offset: 0}, gotParams)
 }
+
+func TestWriteJSON_MarshalError(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]any{"bad": make(chan int)})
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "failed to encode response")
+}
+
+func TestCreateIncident_ValidationAndBodyErrors(t *testing.T) {
+	r := newTestMux(&fakeIncidentService{})
+
+	t.Run("nil body", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/incidents", nil)
+		req.Body = nil
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("validation failure returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewBufferString(`{"reporter_id":"","subject":"x","description":"y"}`))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "reporter_id")
+	})
+
+	t.Run("body exceeds 1 MiB limit", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), maxRequestBodyBytes+10)
+		req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(oversized))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("assume good intentions error returns 400", func(t *testing.T) {
+		svc := &fakeIncidentService{
+			createFn: func(_ context.Context, _ domain.IncidentCreate) (*domain.Incident, error) {
+				return nil, service.ErrAssumeGoodIntentions
+			},
+		}
+		h := newTestMux(svc)
+		req := httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewBufferString(`{"reporter_id":"j","subject":"s","description":"d"}`))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+}
+
+func TestListIncidents_ValidationAndServiceError(t *testing.T) {
+	t.Run("invalid limit", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents?limit=abc", nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "Invalid limit")
+	})
+
+	t.Run("invalid offset", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents?offset=xyz", nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "Invalid offset")
+	})
+
+	t.Run("service error returns 500", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{
+			listFn: func(_ context.Context, _ domain.ListParams) (domain.ListResult, error) {
+				return domain.ListResult{}, assert.AnError
+			},
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents", nil))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+	})
+}
+
+func TestGetIncident_Handler(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{
+			getFn: func(_ context.Context, id uint64) (*domain.Incident, error) {
+				return &domain.Incident{ID: id, Subject: "hello"}, nil
+			},
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents/42", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), "hello")
+	})
+
+	t.Run("invalid id returns 400", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents/not-a-number", nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "Invalid ID format")
+	})
+}
+
+func TestPatchIncident_Handler(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		body       string
+		patchFn    func(ctx context.Context, id uint64, patch domain.IncidentPatch) (*domain.Incident, error)
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "invalid id",
+			path:       "/incidents/bad",
+			body:       `{"status":"resolved"}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   "Invalid ID format",
+		},
+		{
+			name:       "invalid json",
+			path:       "/incidents/1",
+			body:       `{bad`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "invalid patch severity",
+			path:       "/incidents/1",
+			body:       `{"severity":9}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   "severity",
+		},
+		{
+			name: "not found",
+			path: "/incidents/404",
+			body: `{"status":"resolved"}`,
+			patchFn: func(_ context.Context, _ uint64, _ domain.IncidentPatch) (*domain.Incident, error) {
+				return nil, domain.ErrNotFound
+			},
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name: "success",
+			path: "/incidents/7",
+			body: `{"status":"resolved","severity":3}`,
+			patchFn: func(_ context.Context, id uint64, _ domain.IncidentPatch) (*domain.Incident, error) {
+				return &domain.Incident{ID: id, Status: domain.StatusResolved}, nil
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "resolved",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestMux(&fakeIncidentService{patchFn: tc.patchFn})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, tc.path, bytes.NewBufferString(tc.body)))
+			assert.Equal(t, tc.wantStatus, w.Code)
+			if tc.wantBody != "" {
+				assert.Contains(t, w.Body.String(), tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestArchiveIncident_Handler(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		archiveFn  func(ctx context.Context, id uint64) error
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "invalid id",
+			path:       "/incidents/abc",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "not found",
+			path: "/incidents/404",
+			archiveFn: func(_ context.Context, _ uint64) error {
+				return domain.ErrNotFound
+			},
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name: "success",
+			path: "/incidents/9",
+			archiveFn: func(_ context.Context, _ uint64) error {
+				return nil
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "archived",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestMux(&fakeIncidentService{archiveFn: tc.archiveFn})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, tc.path, nil))
+			assert.Equal(t, tc.wantStatus, w.Code)
+			if tc.wantBody != "" {
+				assert.Contains(t, w.Body.String(), tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestWellnessAndVouch_ErrorPaths(t *testing.T) {
+	r := newTestMux(&fakeIncidentService{
+		complimentFn: func(_ context.Context) (string, error) { return "", assert.AnError },
+		wisdomFn:     func(_ context.Context) (string, error) { return "", assert.AnError },
+		bouquetFn:    func(_ context.Context) (*domain.WholesomeBouquet, error) { return nil, assert.AnError },
+		vouchFn:      func(_ context.Context, _ uint64) error { return domain.ErrNotFound },
+	})
+
+	for _, tc := range []struct {
+		method     string
+		path       string
+		wantStatus int
+	}{
+		{http.MethodGet, "/compliments", http.StatusInternalServerError},
+		{http.MethodGet, "/wisdom", http.StatusInternalServerError},
+		{http.MethodGet, "/bouquet", http.StatusInternalServerError},
+		{http.MethodPost, "/incidents/bad/vouch", http.StatusBadRequest},
+		{http.MethodPost, "/incidents/99/vouch", http.StatusNotFound},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			assert.Equal(t, tc.wantStatus, w.Code)
+		})
+	}
+}
+
+func TestGetDeepHealth_Handler(t *testing.T) {
+	t.Run("all healthy returns 200", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{
+			healthFn: func(_ context.Context) map[string]string {
+				return map[string]string{"database": "healthy", "pkgsite": "healthy"}
+			},
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health/deep", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"overall":true`)
+	})
+
+	t.Run("any unhealthy returns 503", func(t *testing.T) {
+		r := newTestMux(&fakeIncidentService{
+			healthFn: func(_ context.Context) map[string]string {
+				return map[string]string{"database": "healthy", "pkgsite": "unhealthy: timeout"}
+			},
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health/deep", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Contains(t, w.Body.String(), `"overall":false`)
+	})
+}

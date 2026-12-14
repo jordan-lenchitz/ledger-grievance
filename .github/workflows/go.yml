@@ -19,7 +19,7 @@ concurrency:
 
 env:
   GO_VERSION: '1.27.5'
-  COVERAGE_MIN: '72'
+  COVERAGE_MIN: '90'
   TRIVY_IMAGE: 'ghcr.io/aquasecurity/trivy:latest'
   HADOLINT_IMAGE: 'ghcr.io/hadolint/hadolint:v2.12.0-alpine'
   PROMETHEUS_IMAGE: 'prom/prometheus:v2.53.0'
@@ -45,8 +45,10 @@ jobs:
           (cd go-app && go mod verify)
           (cd cli && go mod verify)
 
-      - name: Validate docker-compose.yml
-        run: docker compose config --quiet
+      - name: Validate docker-compose files
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.ci.yml config --quiet
 
       - name: Validate JSON assets
         run: |
@@ -211,6 +213,33 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload benchmark results for benchstat
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: go-app/bench.txt
+          retention-days: 30
+
+  e2e:
+    name: Containerized Full-Stack E2E Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go-app/go.sum
+            cli/go.sum
+
+      - name: Build production Docker image
+        run: docker build -t ledger-grievance-api:ci ./go-app
+
+      - name: Run full-stack E2E smoke test & ledger-cli checks
+        run: ./scripts/e2e.sh
+
   iac:
     name: OpenTofu IaC Validation
     runs-on: ubuntu-latest
@@ -232,8 +261,11 @@ jobs:
         run: tofu -chdir=tofu validate
 
   security:
-    name: Security (govulncheck & Trivy Triple Scan)
+    name: Security (govulncheck, Trivy SARIF & CycloneDX SBOM)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v6
 
@@ -256,44 +288,100 @@ jobs:
       - name: Build production Docker image
         run: docker build -t ledger-grievance-api:ci ./go-app
 
-      - name: Trivy filesystem scan (vulns, secrets, misconfig)
+      - name: Prepare security reports directory
+        run: mkdir -p "${{ runner.temp }}/security-reports"
+
+      - name: Trivy filesystem scan (vulns, secrets, misconfig -> SARIF)
+        id: trivy-fs
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/workspace:ro" \
+            -v "${{ runner.temp }}/security-reports:/reports" \
             "${{ env.TRIVY_IMAGE }}" fs \
             --scanners vuln,secret,misconfig \
             --severity HIGH,CRITICAL \
+            --format sarif \
+            --output /reports/trivy-fs.sarif \
             --exit-code 1 \
             --ignorefile /workspace/.trivyignore \
             /workspace
 
-      - name: Trivy IaC config scan (tofu/)
+      - name: Upload Trivy filesystem SARIF
+        if: always() && (steps.trivy-fs.outcome == 'success' || steps.trivy-fs.outcome == 'failure')
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ runner.temp }}/security-reports/trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Trivy IaC config scan (tofu/ -> SARIF)
+        id: trivy-config
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/workspace:ro" \
+            -v "${{ runner.temp }}/security-reports:/reports" \
             "${{ env.TRIVY_IMAGE }}" config \
             --severity HIGH,CRITICAL \
+            --format sarif \
+            --output /reports/trivy-config.sarif \
             --exit-code 1 \
             --ignorefile /workspace/.trivyignore \
             /workspace/tofu
 
-      - name: Trivy container image scan
+      - name: Upload Trivy IaC config SARIF
+        if: always() && (steps.trivy-config.outcome == 'success' || steps.trivy-config.outcome == 'failure')
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ runner.temp }}/security-reports/trivy-config.sarif
+          category: trivy-config
+
+      - name: Trivy container image scan (-> SARIF)
+        id: trivy-image
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "${{ github.workspace }}/.trivyignore:/root/.trivyignore:ro" \
+            -v "${{ runner.temp }}/security-reports:/reports" \
             "${{ env.TRIVY_IMAGE }}" image \
             --severity HIGH,CRITICAL \
+            --format sarif \
+            --output /reports/trivy-image.sarif \
             --exit-code 1 \
             --ignore-unfixed \
             --ignorefile /root/.trivyignore \
             ledger-grievance-api:ci
 
+      - name: Upload Trivy container image SARIF
+        if: always() && (steps.trivy-image.outcome == 'success' || steps.trivy-image.outcome == 'failure')
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ runner.temp }}/security-reports/trivy-image.sarif
+          category: trivy-image
+
+      - name: Generate CycloneDX SBOM for ledger-grievance-api:ci
+        id: sbom
+        if: always() && steps.trivy-image.outcome != 'skipped'
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "${{ runner.temp }}/security-reports:/reports" \
+            "${{ env.TRIVY_IMAGE }}" image \
+            --format cyclonedx \
+            --output /reports/sbom.cdx.json \
+            ledger-grievance-api:ci
+
+      - name: Upload CycloneDX SBOM artifact
+        if: always() && steps.sbom.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: ${{ runner.temp }}/security-reports/sbom.cdx.json
+          retention-days: 30
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [ hygiene, lint, unit, integration, fuzz, bench, iac, security ]
+    needs: [ hygiene, lint, unit, integration, fuzz, bench, e2e, iac, security ]
     steps:
       - name: Evaluate CI results
         env:
@@ -303,6 +391,7 @@ jobs:
           RES_INTEGRATION: ${{ needs.integration.result }}
           RES_FUZZ: ${{ needs.fuzz.result }}
           RES_BENCH: ${{ needs.bench.result }}
+          RES_E2E: ${{ needs.e2e.result }}
           RES_IAC: ${{ needs.iac.result }}
           RES_SECURITY: ${{ needs.security.result }}
         run: |
@@ -316,11 +405,12 @@ jobs:
             echo "| Integration & Migrations | $RES_INTEGRATION |"
             echo "| Fuzz | $RES_FUZZ |"
             echo "| Benchmarks | $RES_BENCH |"
+            echo "| Full-Stack E2E Smoke | $RES_E2E |"
             echo "| OpenTofu IaC | $RES_IAC |"
-            echo "| Security (govulncheck + Trivy) | $RES_SECURITY |"
+            echo "| Security (govulncheck + Trivy SARIF + SBOM) | $RES_SECURITY |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          for s in "$RES_HYGIENE" "$RES_LINT" "$RES_UNIT" "$RES_INTEGRATION" "$RES_FUZZ" "$RES_BENCH" "$RES_IAC" "$RES_SECURITY"; do
+          for s in "$RES_HYGIENE" "$RES_LINT" "$RES_UNIT" "$RES_INTEGRATION" "$RES_FUZZ" "$RES_BENCH" "$RES_E2E" "$RES_IAC" "$RES_SECURITY"; do
             if [ "$s" != "success" ]; then
               echo "CI Gate failed: at least one required job did not succeed."
               exit 1

@@ -265,3 +265,71 @@ func TestSubSecondPrecondition(t *testing.T) {
 		})
 	}
 }
+
+func TestMaliciousCompliance_EdgePaths(t *testing.T) {
+	t.Run("ContentGatekeeper passes non-POST, empty body, invalid JSON, and handles escaped keywords", func(t *testing.T) {
+		h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		}), ContentGatekeeper())
+
+		// Non-POST bypass
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents", nil))
+		assert.Equal(t, http.StatusAccepted, w.Code)
+
+		// Empty body bypass
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewReader(nil)))
+		assert.Equal(t, http.StatusAccepted, w.Code)
+
+		// Invalid JSON with backslash passes through to downstream handler
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewBufferString(`{"subject":"\broken`)))
+		assert.Equal(t, http.StatusAccepted, w.Code)
+
+		// Unicode-escaped coffee triggers 418
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/incidents", bytes.NewBufferString(`{"subject":"\u0063offee","description":"ok"}`)))
+		assert.Equal(t, http.StatusTeapot, w.Code)
+	})
+
+	t.Run("SubSecondPrecondition subpaths, non-numeric id, nil lookup, and 500 lookup error", func(t *testing.T) {
+		passHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		// Non-mutating method passes through
+		hNil := Chain(passHandler, SubSecondPrecondition(nil))
+		w := httptest.NewRecorder()
+		hNil.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/incidents/1", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+
+		// Nil lookup passes through once header parses
+		req := httptest.NewRequest(http.MethodPatch, "/incidents/1", nil)
+		req.Header.Set("X-Nanosecond-Epoch", "12345")
+		w = httptest.NewRecorder()
+		hNil.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+
+		// Subpath (/incidents/1/vouch) and non-uint ID pass through
+		for _, path := range []string{"/incidents/1/vouch", "/incidents/abc"} {
+			r := httptest.NewRequest(http.MethodPatch, path, nil)
+			r.Header.Set("X-Nanosecond-Epoch", "12345")
+			rec := httptest.NewRecorder()
+			hNil.ServeHTTP(rec, r)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+
+		// Lookup generic error returns 500 with request_id
+		hErr := Chain(passHandler, RequestID(), SubSecondPrecondition(func(_ context.Context, _ uint64) (time.Time, error) {
+			return time.Time{}, assert.AnError
+		}))
+		reqErr := httptest.NewRequest(http.MethodPatch, "/incidents/1", nil)
+		reqErr.Header.Set("X-Nanosecond-Epoch", "12345")
+		reqErr.Header.Set("X-Request-ID", "req-500-test")
+		wErr := httptest.NewRecorder()
+		hErr.ServeHTTP(wErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
+		assert.Contains(t, wErr.Body.String(), "req-500-test")
+	})
+}
